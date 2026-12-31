@@ -1,3 +1,12 @@
+# _ac_win_sxs.ps1 - one-off enumeration of every top-level window owned by the running Chrome SxS processes: hwnd, class, title and rect (EnumWindows filtered to the SxS pids).
+#
+# WHY: left from the session that had to pick the correct SxS top window for the hover/menu tests
+# without trusting MainWindowHandle (tab titles change constantly, multiple windows exist). The printed
+# handle fed the hardcoded $win values of Test/_ac_win_probe.ps1 / Test/_ac_win_sxs2.ps1.
+#
+# Usage:
+#   powershell -File Test\_ac_win_sxs.ps1   (no arguments; Chrome SxS must be running)
+# Exit: prints "SxS pids: ..." and one "hwnd=... cls=... title=... rect=..." line per top-level window; always exit 0.
 Add-Type @"
 using System;
 using System.Text;

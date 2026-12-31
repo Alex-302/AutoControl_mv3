@@ -29,6 +29,10 @@
 | **Open items (mouse-over zones)** | `Docs/TODO-mouseover-zones.md` |
 | **Open items (menu-item zones 41-51)** | `Docs/TODO-menu-items.md` |
 | **Open items (helper auto-heal)** | `Docs/TODO-helper-autoheal.md` |
+| **Open items (userScripts re-enable latency)** | `Docs/TODO-userscripts-toggle-recovery.md` |
+| **Open items (subframe `runInPageCtx` / `include`)** | `Docs/TODO-subframe-injection.md` |
+| **Open items (`ACtl` hangs in background scripts)** | `Docs/TODO-background-actl-hang.md` |
+| **Open items (`__acRelayN` second-probe deep-hop loss)** | `Docs/TODO-second-probe-deep-loss.md` |
 | Historical one-offs | `Docs/archive/`, `Test/archive/README.md` |
 
 ## Change routing - read before editing
@@ -111,11 +115,14 @@ This includes comments, log strings, and error messages in `sw.js`,
   `NATIVE-REVERSING-2026-08-31.md` (hover-region/MSAA root cause, Ghidra
   RE session — addresses, Chromium facts, live region map, patch plan).
 - **`Test/`** = the LIVE toolset. **`README.md` is its source of truth**: harness
-  docs, the physical-test rules (the engine DROPS synthetic input, so wheel
-  tests need a real hand) and a **GENERATED inventory of every tool in the
-  folder** — refresh `node Test/_tools_index.js`, verify `--check`, pinned by
-  mh_test **B59**. Do NOT list tools here: describe a tool in its own header
-  comment instead. Three things worth knowing without opening the README:
+  docs, the physical-test rules (**injected input is only ignored when
+  `advOpts.ignInjInp` asks for it** — on shipped default settings the key is
+  absent and a scripted wheel DOES fire a trigger, so a scripted wheel is
+  evidence only when the stored value was read and printed; measured
+  2026-12-31, `Test/LIVE-BASELINE.md` §18) and a **GENERATED inventory of every
+  tool in the folder** — refresh `node Test/_tools_index.js`, verify `--check`,
+  pinned by mh_test **B59**. Do NOT list tools here: describe a tool in its own
+  header comment instead. Three things worth knowing without opening the README:
   `mh_test.js` is THE SW harness (**it lives here, NOT in `mv3-build/`: that
   folder is the extension itself and must stay clean**), `ac_zone_helper.cs` +
   the zone tools are the native half of the mouse-over work, and
@@ -215,8 +222,8 @@ otherwise the next session starts from zero. Concretely:
 
 1. **New findings go into the docs immediately** — do not postpone "until it
    stabilizes": add to `Docs/NATIVE_PROTOCOL.md` (protocol), `Docs/DECODE.md`
-   (deobfuscation map — the file `/memories/repo/deobfuscation-map.md` is
-   also a good place), `Docs/FEATURES-MV3.md` (feature status & port gaps —
+   (the deobfuscation map — the ONLY source of truth for decoded symbols),
+   `Docs/FEATURES-MV3.md` (feature status & port gaps —
    single source of truth; broken items are tracked in §7 with
    section links), gotchas → `Docs/GOTCHAS.md`, CDP/tooling procedures →
    `Docs/CDP-DEBUGGING.md`, whichever fits.
@@ -227,9 +234,12 @@ otherwise the next session starts from zero. Concretely:
    `%UserProfile%\AppData\Local\AutoControl`), and the verification
    checklist. Whenever the native-install TODO is fixed or any toggle/path
    changes, update README.md in the same change.
-2. **Every fix ships with a doc line** — at minimum a bullet in the relevant
-   doc + a session-memory note (`/memories/session/autocontrol-mv3.md`):
-   symptom → root cause → fix → rebuild status.
+2. **Every fix ships with a doc line** — a dated bullet in the relevant doc
+   (plus `CHANGELOG.md` when the behavior is user-visible): symptom → root
+   cause → fix → rebuild status. A note in the agent's own memory store is a
+   convenience, not the record: there is NO `/memories/` path in this
+   repository (writing one would be an outside write per the Scope rule), so
+   everything a reviewer can check MUST live in `Docs/`.
 3. **Deobfuscation map**: when you decode a symbol/function, record it
    (`_qe=1` LMB, `_md=2` RMB, `_4e=60` config, `_zs` reads script code from
    `_if`, `_Mi` fires `_Gu`/`_B` subscriptions after storage write, etc.).
@@ -237,7 +247,9 @@ otherwise the next session starts from zero. Concretely:
    handshake step goes into `Docs/NATIVE_PROTOCOL.md` with the exact wire
    format.
 5. **Bundle rebuild notes**: state the bundle size after each rebuild in the
-   session memory (quick sanity: marker present? size changed?).
+   change note (`Docs/CHANGE-HANDOFF.md` shape) and keep the recorded bundle
+   claim current (`Docs/BUNDLE-BUILD.md`, `Test/LIVE-BASELINE.md`) — quick
+   sanity: marker present? size changed?
 6. **🔴 HIGH PRIORITY — deobfuscation & protocol DISCOVERIES and
    INACCURACY CORRECTIONS are documented THE MOMENT they are made — not only
    changes, and not only in code-changing sessions.** A session that decoded
@@ -259,9 +271,10 @@ otherwise the next session starts from zero. Concretely:
    the Web Store listing, `files/Native-Component.exe`) in docs, README or code.
    The working copy is the GitHub Pages mirror
    <https://alex-302.github.io/AutoControl_mv3/> — the original paths plus
-   `.htm` (`…/https@www.autocontrol.app/faq.htm`); the exact page mapping is in
-   README §1.1. The ONLY intentional exceptions are the struck-through original
-   website URL in `README.md` §1 (the "it's dead" notice) and the
+   `.htm` (`…/https@www.autocontrol.app/faq.htm`); the exact page mapping is
+   the `_Zl` row of `Docs/DECODE.md`. The ONLY intentional exceptions are the
+   struck-through original website URL in `README.md` §1 (the "it's dead"
+   notice) and the
    `web.archive.org` snapshot of the Web Store listing (the dead store URL
    itself is intentionally gone from the README).
    ⚠ The UI's own help links point at the mirror since 2026-09-13: `_Zl`
@@ -281,7 +294,8 @@ otherwise the next session starts from zero. Concretely:
    (2023-09-03, raw `id_` URL — no archive toolbar) and lives in the mirror as
    `chromium-bugs.htm` with its 5 images; `files/Native-Component.exe` has NO
    snapshot anywhere and stays dead (the port installs the native component
-   from its own `file69.dat`). Inventory: `/memories/session/autocontrol-mv3.md`.
+   from its own `file69.dat`). Inventory: the `_Zo`/`_Zl` rows of
+   `Docs/DECODE.md`.
    ⚠ **The support forum (`groups.google.com/g/autocontrol_app`) was removed
    from the UI on 2026-10-10 (dead).** The `support` key is gone from `_4a`
    (`file10.js`), from the `_Lh`/`_Ht` repair popups (`file70.js`) and from

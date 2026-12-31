@@ -64,7 +64,7 @@
   },
   "web_accessible_resources": [
     {
-      "resources": ["AutoCtrl/*", "res/*", "*.html"],
+      "resources": ["AutoCtrl/*", "res/*"],
       "matches": ["<all_urls>"]
     }
   ],

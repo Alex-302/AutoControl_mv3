@@ -1,3 +1,14 @@
+# _ac_honeypot.ps1 - MSAA wake-up experiment: sends WM_GETOBJECT to the Chrome_RenderWidgetHostHWND page window, reads its root accName, and re-probes AccessibleObjectFromPoint before/after to see what changed.
+#
+# WHY: one-off probe left from the hovered-element/MSAA investigation (Docs/archive - the
+# NATIVE-REVERSING session): the engine reads hover/region data through MSAA, and whether querying the
+# accessibility tree WAKES it changes what the same screen points answer. The script prints a BEFORE
+# baseline (page + tabstrip points), the WM_GETOBJECT result (wParam 0, lParam 1, SendMessageTimeout),
+# the root accName via AccessibleObjectFromWindow(OBJID_CLIENT), and the same point probes AFTER.
+#
+# Usage:
+#   powershell -File Test\_ac_honeypot.ps1   (no arguments; expects a Chrome SxS window open - the one whose title matches "sxs" is used)
+# Exit: prints the before/after point probes (MSAA hr + role/name), "honey pot sent, lresult=..." and the root accName; always exit 0.
 Add-Type -ReferencedAssemblies Accessibility @"
 using System;
 using System.Text;

@@ -339,10 +339,300 @@ intentionally). Full round-by-round narratives live in `Docs/archive/`
   execution overwrote the clipboard with "undefined"). mh_test asserts
   exactly 1 answering listener.
 - **z-bundle results** (captureTab/on/getTabInfo/pubVar/...) are
-  `{funcCode, args}` objects with a GENERATOR attached as Symbol.iterator —
-  the file42 relay must evaluate them (`FN(funcCode)(...args)` + iterator
-  loop) and convert iterables to plain arrays before postMessage
-  (DataCloneError otherwise). `_Ii` is just `(...a)=>[].concat(...a)`.
+  `{funcCode, args}` objects with a GENERATOR attached as Symbol.iterator.
+  Since the 2026-12-28 bridge fix they are evaluated LOCALLY in
+  the USER_SCRIPT proxy (`__acResolve` in sw.js jsCode, via `window.FN` =
+  eval). J(...) iterable maps are returned as plain `[key, value]` arrays
+  (same shape as the old `__post` conversion); plain arrays keep their shape.
+  The USER_SCRIPT world CSP MUST include `'unsafe-eval'` for this
+  (`configureWorld({csp: "script-src 'self' 'wasm-unsafe-eval'
+  'unsafe-eval' blob: data:; object-src 'self'", messaging: true})`).
+  `_Ii` is just `(...a)=>[].concat(...a)`.
+- **Private control-channel invariant (2026-12-28, reworded 2026-12-29): NO
+  window.postMessage the page can see on the USER_SCRIPT <-> SW control channel.**
+  Any web page could post the old `acUserApi` / `acMainWorld` / `acEvt` /
+  `acUserApiRes` messages (same window as the USER_SCRIPT world) and
+  call ACtl (runCommand = cmd.exe, saveFile/getFile, clipboard), spoof events
+  or invent results. The ONLY USER_SCRIPT <-> extension channels are now:
+  `chrome.runtime.sendMessage` -> `chrome.runtime.onUserScriptMessage`
+  (`__acUs: "api" | "mainWorld" | "execResult"`) and a private port
+  `chrome.runtime.connect({name:"ac-us-evt"})` ->
+  `chrome.runtime.onUserScriptConnect` for ACtl.on/off events. Results of
+  execUserFunc return SW -> file42 as a private `chrome.tabs.sendMessage`
+  `{type:"execUserFuncResult", id, enc:{frameId}}`. file42 keeps only its
+  chrome-less sandbox fallback listener (`if(y)window.addEventListener`).
+  The wording matters: the invariant is about the CONTROL channel. Since
+  2026-12-31 it covers `ACtl.runInPageCtx(func)` as well - that call used to
+  round-trip through the page's own window (`{funcName,args}` out,
+  `{response}` back), which was the only way to run a user function in the MAIN
+  world at all, and no longer does (see the closure bullet below).
+ - **`ACtl.runInPageCtx(func)` returns its value from the injection itself
+   (CLOSED 2026-12-31, commit `9dd589f`).** The FUNC branch of `W()` injects a
+   self-contained body that runs the user function and returns a **tagged
+   envelope** - `{ok:1,v:__acEnc(result)}` or `{ok:0,error:<message>}` - as the
+   completion value of `chrome.userScripts.execute`, which does await a
+   thenable. Nothing on this path touches a page channel: there is no
+   `window.postMessage` invoke and no listener waiting for a page answer, so a
+   page that hooks `window.postMessage` can neither break the call nor fake the
+   result. Why an envelope and not the raw value: a synchronous `throw`, an
+   async `throw` and a rejected promise ALL come back as `result:null` with the
+   execute promise FULFILLED, so "no answer" must not be expressible as a value
+   the function can return - `null == c` still uniquely means "the injection
+   never answered" (`no answer from the page context (injection)`), a throw
+   surfaces as `runInPageCtx: <message>`, and a function that returns
+   `undefined` resolves `undefined` (it travels as a tagged value). Values
+   cross through the repo codec (`__acEncVal`/`__acDecVal`), never raw
+   structured clone, and the body fails LOUDLY if the codec is missing in that
+   world (`runInPageCtx: the user-script codec is unavailable in this world`).
+   Non-serializable results are NOT all reported: a circular value raises
+   `the result is not serializable: circular value`, but a DOM node arrives as
+   `{}` and a function or Symbol as `undefined` - Chrome serializes the
+   completion value and the codec walks own-enumerable props only.
+   The legacy `funcExecLstnr` listener that made the old round trip work is kept
+   but NO-OPED in `sw.js` (`if (g === "funcExecLstnr")`), so the `var m=` proxy,
+   `__acMsgNonce`/`acN` and `__acPendingVar`/`__acVarQueue`/8 s flush are
+   unreachable legacy shape: if a `{code:"var ..."}` caller ever reappears, the
+   "no page-triggerable call" property above is what silently breaks. mh_test
+   **B69** pins the closed contract (behaviourally, in a `vm`, against the
+   shipped bytes) and `Test/ac_pin_mutation_test.js` proves its teeth.
+   HISTORY (dated, not current): the 2026-12-29 version minted a per-call
+   token `K` that authenticated only the ANSWER, so the page could still post
+   its own `{funcName,args}` and run the real user function with page-chosen
+   args. `K` had to stay out of every channel the page could see and out of MAIN-world
+   logs - the first version of that fix was bypassed by copying it off the wire,
+   and a page hooking `console.warn` learned it anyway, which is why the
+   round-16e DIAG logs were deleted (mh_test B13 pins the proxy).
+- **A missing `runInPageCtx` answer is a timeout, not a `TypeError` (2026-12-29).**
+  The transport can resolve `undefined` (file48 `n()` 2x6s give-up, the
+  dedup/cold-init `respond({result:void 0})` path), and `if (c.error)` on
+  that produced `Cannot read properties of undefined`. A delivered answer is
+  ALWAYS an object (`{result}`/`{error}`), so `null == c` now uniquely means
+  "no answer" and throws `no answer from the page context (timeout)`. A user
+  function that really returns `undefined` still resolves `undefined`.
+   Since 2026-12-31 the FUNC path has its OWN literal for the same idea:
+   `no answer from the page context (injection)`, thrown when the injected body's
+   completion value collapsed to null. The `(timeout)` literal above belongs to
+   the string/URL branch, whose transport can still resolve `undefined`. Neither
+   of them is how a real failure looks: a delivered answer is always an object,
+   and a user function that throws surfaces as `runInPageCtx: <message>`.
+- **`ACtl.runInPageCtx` from a SUBFRAME runs in the TOP frame — open, measured
+  2026-12-29.** Not a platform limit: Chrome delivers the correct
+  `sender.frameId` for a USER_SCRIPT world in a child frame (measured
+  `frameId=16` with the child URL and `documentId`), and the product then throws
+  the frame away. Root cause in shipped code: a subframe's `ACtl.runInPageCtx` is
+  an ACtl **API** message (`{__acUs:"api", props:["runInPageCtx",…]}`), and
+  `__acHandleUserApi` (sw.js) builds the request the bundle sees from
+  `type/scriptId/props/args/targetTabs/trigInstId` only — **no frame identity at
+  all** — so the bundle asks for the *tab*, the MAIN-world injection is issued by
+  the frame-0 dispatcher (`{tabId, allFrames:false}`), and the code executes in the
+  TOP document (`[AC-MV3-EXEC-MAIN] res=object frame=0`, dialog carries the top
+  MAIN sentinel). Pre-existing: the same probe against `09c7e93` (the revision
+  before the 2026-12-28/29 hardening rounds) gives the identical result, and
+  `__acHandleUserApi`/`__acHandleUserMainWorld`/`__acInjectCode` are byte-identical
+  between them — so do NOT "hunt the regression", there is none. ⚠ The original
+  "fixed 2026-08-12" claim (FEATURES-MV3 §7 row 5) rested on a **blind pin**: B46
+  asserted the SW-side message shape, and a scratch build with the routing
+  deliberately broken (`const frameId = … : 0` → `const frameId = 0`) kept it
+  GREEN. B46 is now behavioural (extracts the shipped functions, runs them in a
+  `vm`, asserts the TARGET objects handed to Chrome: `{tabId, frameIds:[7]}` for a
+  child sender vs `{tabId, allFrames:false}` for the top one) and mutation-proved.
+  Lesson for any frame-routing change: pin the object Chrome receives, never the
+  source text. Evidence: `Test/cdp_frameid_probe.js` + `Test/ac_probe_build.js`,
+  record in `Test/LIVE-BASELINE.md` §17.
+- **An `alert()` in a BACKGROUND script is a page dialog that silently hangs the
+  offscreen document (2026-12-29).** The dialog event is real
+  (`file23.html?acTok=…`, `hasBrowserHandler=true`) but there is no tab UI to
+  dismiss it, so the document stops between the pre-`alert` and post-`alert`
+  markers and nothing reports it. Do not diagnose a background script from the
+  tab console: prove liveness with a server hit (or an extension-side log) on
+  BOTH sides of the blocking call. `alert` in a tab is benign — a never-dismissed
+  dialog does not fake a failure (the 3 s answer fires as shipped,
+  `[AC-DUP] execUserFunc TIMEOUT`, other tabs answer in ~4 ms, no force-shift),
+  but a result older than the 120 s watchdog is discarded **silently**.
+- **`ACtl.include` called from a child frame never returns (2026-12-29, open).**
+  No code executes and the awaited call hangs (measured `__cdpTimeout:32000`). The
+  cause is in the shipped bundle, not in Chrome: `case "include"` uses the legacy
+  tab-level `_Yk.tabs["executeScript"](id,{code,runAt:"document_start"},cb)` —
+  tab-scoped, aimed at `document_start` on an already-loaded document, frame-less,
+  and with no answer path back to a subframe caller. Before touching it, separate
+  "the callback never fires" from "it fires in a frame nobody is waiting in" —
+  instrument the `inject`/`apiResp` path per URL scheme (`data:` vs `http:`) and
+  for a top-frame caller.
+- **Extension messaging is authenticated by sender (2026-12-29).** All three
+  runtime listeners (SW `chrome.runtime.onMessage`, the bundle's `file48 m()`,
+  the file42 content listener) drop a message whose `sender.id` is present
+  and is not `chrome.runtime.id`. Before this, any other installed extension
+  that knew our id could drive the worker: `postMsg`/`postWithCb` forward a
+  RAW native message (type 260 = run commands) and `execUserFunc` runs
+  supplied code in the USER_SCRIPT world. Messages with no `sender.id` still
+  pass (SW-side paths). The companion toolbar buttons are unaffected — they
+  arrive on `chrome.runtime.onMessageExternal` (`file62_mv3.js`), a different
+  event that the gate does not touch.
+- **The script sandbox is no longer web-accessible (2026-12-29).**
+  `web_accessible_resources` is `["AutoCtrl/*","res/*"]` — `*.html` is GONE,
+  and that removal (not the token) is what stops a web page from embedding
+  `chrome-extension://<id>/file23.html` and having it `eval` a posted
+  `{funcCode}`. Every extension HTML is loaded only from extension documents
+  (`main.html` = options page/tabs.create, `offscreen.html` =
+  createDocument, `file71.html` = windows.create popup, `file23.html` = the
+  `<iframe>` made by `offscreen.js` / `file48 e()`, the rest are `<import>`
+  templates), so nothing needed WAR. If a live check ever shows an extension
+  page failing to load, re-add the ONE named file, never `*.html` again. The
+  `acTok` query on the sandbox iframe stays as spam suppression only: a page
+  that could embed its own `file23.html?acTok=x` also chooses the value, so
+  the token alone proves nothing.
+ - **The hover probe answers over `chrome.runtime` and is slotted by an
+   SW-minted capability (2026-12-31, `b3c09ec` + the depth-trust fix).** The
+   protocol has two channels and only one of them the page can see.
+   *Answers* go out of each frame over
+   `chrome.runtime.sendMessage({acProbeAns:1, …})` and come back to the SW
+   listener in `file70`: a plain web page has no `chrome.runtime`, so the ANSWER
+   is neither observable nor reproducible from the page. ⚠ Do not extend that to the
+   token: a capability is `probeId + "." + seq + "." + rand` and is delivered
+   with `contentWindow.postMessage({viewportPoint,smartMode,acCap},"*")`, so the
+   recipient page's MAIN world can read the probe token out of the capability it
+   observes. The answer is private; the request, which carries the token as a
+   prefix, is public by design. Every branch
+   answers synchronously, so no frame logs `Unchecked runtime.lastError`.
+   *Requests* still travel down through the parent (only the frame that owns the
+   host `<IFRAME>` can compute the rect/border/padding transform), so the
+   request is the half the page can see and is what a page script could post. That is
+   why the depth is no longer taken from it: the SW mints a **single-use
+   capability** per hop (`probeId.seq.rand`), delivers it to the parent's
+   isolated world as the *reply* to that parent's answer, and the relaying
+   isolated world posts `{viewportPoint, smartMode, acCap}` into
+   `contentWindow`. The frame accepts a relay only on a **well-formed** request
+   (`Array.isArray(viewportPoint)` with two finite numbers) and only from
+   `parent` (`a.source != parent` rejects sibling and grandparent posts); the
+   capability must be one it has not used, and the used-mark is written **only
+   after a successful walk**, so a failed attempt stays redeemable. A frame also
+   honours at most `__acMaxRelayPosts = 4` **well-formed** relay posts per probe
+   (re-armed by the `{acProbeTok}` broadcast and by the top start, so a frame that
+   misses that broadcast - one created after it - keeps its old count and silently
+   loses the hop until the next probe: nothing exposes `__acRelayN` to the SW).
+   ⚠ The budget is why a flood is not free and not fatal either: junk-shaped posts
+   are inert (no walk, no message), while `__acMaxRelayPosts` **well-formed** posts
+   with made-up capabilities from the parent suppress that child's hop for the
+   whole probe. The used-store is capped at 64 marks and cleared wholesale
+   (`if(u.__n>64)` in `__acMark`) when the 65th mark is taken; because the frame
+   also accepts at most `__acMaxRelayPosts` posts per probe, that ceiling is
+   reached across probes, not by one flood, and a re-armed capability then costs one
+   `elementsFromPoint` walk plus one `{ok:0,drop:"cap-used"}` reply, nothing more.
+   The SW slots answers strictly by its own mint table and **ignores
+   `m.probeSeq`**, so the page cannot pick a depth; a child capability is minted
+   only as the reply to an answer whose DOM hit was an `IFRAME`, so the chain
+   grows only where a frame really reported one. ⚠ `last` is the consuming
+   frame's own DOM decision, but at a point the page may have chosen: `last` is
+   decided by `c[0].tagName === "IFRAME"` on `document.elementsFromPoint(point)`,
+   so a parent that wins the relay for a hop also decides whether that hop
+   reports an IFRAME and therefore whether the chain continues there. The early
+   close additionally requires depths 0..maxSeq
+   to be contiguous. Guards: `sender.id === chrome.runtime.id` and
+   `sender.tab.id` must match the running probe, a `top:1` claim must come from
+   `sender.frameId === 0` and may fill depth 0 once, `elemsFromPoint` is
+   validated before merging (max 32 entries, 3 fields, 2048 chars), probes live in a
+   per-tab map (`__acProbes`), the merge is DEEPEST-FIRST by a descending sort
+   (index 0 is what `_Ut`/`_ji(e,0,1)` matches, so this order is load-bearing),
+   and the whole collection is bounded by a 250 ms settle and a 1500 ms absolute
+   cap; the hop limit is `__acProbeMaxHops = 16`, i.e. depths 0..16 inclusive
+   (17 slots) - the code is the authority, not the prose. A frame that cannot
+   answer at a well-formed point replies `unable:1`, and that reply does **not**
+   spend the capability: `p.used` is untouched, only a per-capability attempt
+   counter is bumped (`p.un`, allocated once per probe in `__acProbeBegin`, so its
+   keys can never exceed the 17 minted capabilities; the count keeps growing past
+   the cap, harmlessly), capped at `__acProbeMaxUnable = 2` accepted `unable`
+   replies per capability - the third and later ones come back `{ok:0,drop:"unable"}`. That is
+   deliberate - if "could not answer" burned the hop, a page could end the chain at
+   any depth for free, with no layout trick. A second `top:1` reply, unable or
+   real, is answered `drop:"seq"` (depth 0 has one writer). Listener registration
+   failure is recorded in `__acProbeListenerOk` and logged with `console.error`,
+   which survives the `sw.js` stub (`sw.js` replaces `log`/`info`/`warn`/`debug`
+   with no-ops unless **Options → Advanced → Log service worker** is on), so the
+   line is visible on shipped defaults; `__acProbeListenerOk` stays the reliable
+   signal either way.
+   ⚠ What a page still owns inside its own same-origin subtree (measured offline,
+   pinned by `Test/mh_test.js` B68): it can re-post a capability it observed and so
+   win which list is kept at that hop; it chooses the point, and therefore whether
+   that hop reports an `IFRAME` and the chain continues; and a capability is bound
+   to a DEPTH, not to a frame, so a page that owns a frame *and* its child can have
+   the child redeem the capability aimed at the parent - and because the merge is
+   descending, that page-influenced list then lands at index 0, which is what the
+   hover actions match. **ACCEPTED RESIDUAL (user decision 2026-12-31): we keep it.**
+   Closing it needs per-frame minting over targeted
+   `tabs.sendMessage({frameId})`; recording a `frameId` at mint time would be a
+   no-op, because a capability is redeemable exactly once and the SW never sees
+   which frame redeems it. `about:blank`/`srcdoc` children cannot be told apart by
+   URL, so full coverage would also mean a new `webNavigation` permission - a
+   user-visible cost for a per-tab page-spoofing case, which is why it was declined.
+   What the page cannot do is fabricate the data itself: `elemsFromPoint`
+   itself is not fabricated by the page: the only writer is the frame's isolated
+   world, entries are `[tagName, srcOrHref, location.href]`, and
+   `/^[a-z]{2,5}:/` is what limits `srcOrHref` (the `background-image` branch and
+   `location.href` are the two pre-existing MV2 exceptions). Consumers are
+   tolerant (`_ji` degrades a malformed entry to `""`), so the exposure is
+   spoofing within the tab, not code injection.
+   ⚠ A `MessageChannel` port is NOT a substitute for `chrome.runtime` here: a
+   transferred `port2` is delivered into the page's MAIN world as
+   `event.data.port`, so the page can post into it - a port is a channel handle,
+   not a closure. That is why the answer moved to `chrome.runtime` instead of a
+   port, and why the pre-fix claim "a page-invented entry affects the point, not the data" was
+   wrong: with `probeSeq`/`last` read off the relay, the page chose the depth
+   slot and could truncate the chain (measured offline on the `b3c09ec` bytes:
+   9/9 rounds took index 0 at lead <= 0 ms, 0/9 at lead >= +0.5 ms, and 27/27
+   truncations via a page-chosen `last:1`).
+   ⚠ `mv3-build/file43.js` was byte-identical to the MV2 baseline
+   (`002A90EA8327A261E3821EE75E4E61C9`) until this work; `file43.js` and
+   `file70.js` are both deliberate deviations from upstream now.
+   HISTORY (dated, not current): the 2026-12-28 mitigation stored a per-probe
+   token in the isolated world and accepted `{elemsFromPoint}` only when
+   `typeof token === "string" && token ===` its own (the type check was the
+   point: with the token unset, a bare `!==` let an untokened page post through
+   in a top frame that had not probed yet), with a tokenless down-relay and a
+   `noTok` close-out; answers travelled by `parent.postMessage`, so a frame that
+   first watched a genuine answer could replay the token (armed control 20/20,
+   `Test/LIVE-BASELINE.md` §14b). `b3c09ec` moved answers to `chrome.runtime` but
+   still read `probeSeq`/`last` from the relay; the depth-trust fix on top of it
+   removed the remaining page-authored fields (`q`, `window.__acProbeSeq`,
+   `noTok`, `acSeq`) - they survive only in a comment, and "a field nobody reads
+   is only a larger surface to keep correct" is the reason they are gone rather than left
+   for compatibility.
+- **"userScripts is off" verdicts expire (2026-12-29).** The old code latched
+  `window.__acUsOk=false` / `__acExecUsFailed=true` permanently on any error
+  matching `/disabled|permission/` — which `configureWorld` rejections also
+  match — so re-enabling the **Allow user scripts** toggle left every call
+  dead until the tab or the worker restarted. Now: only a message that proves
+  the toggle counts — either the generic branch (mentions user scripts AND an
+  enablement word) or the EXACT sentence Chrome really prints,
+  `'userScripts.execute' is not available in this context.` (compared with `===`,
+  never `includes`/regex: Chrome reuses that phrase for contexts where user
+  scripts cannot run even with the toggle ON — extension pages, `chrome://`, Web
+  Store) — `configureWorld` rejections stay excluded, the message must repeat
+  twice **from the same context** (the SW streak is keyed `tabId:frameId`; the
+  page side keys by its own window), success clears it, and the latch
+  expires (60 s SW / 15 s page). The rule lives twice (`__acUsToggleOffMsg` in
+  `sw.js`, `__acUsToggleOff` in `file42.js`) and the two copies MUST stay
+  identical in wording, or one side fast-fails while the other retries.
+  The 3 s ack timeout, the 6 s cold-frame retry
+  and the 120 s result watchdog are unchanged and no retry is awaited.
+  ⚠ Verifying any of this from the tab console needs **Options → Advanced →
+  "Log page scripts"** (`logPage`, see `MV3-ARCHITECTURE.md`): `file42` silences
+  `console.warn` in its isolated world by default, so a missing `[AC-F42]` line
+  says nothing about the latch. And do NOT "fix" slow recovery by clearing the
+  page gate from the SW on TTL expiry without measuring it: recovery was measured
+  at 67.8 s because each SW-cached error re-arms the page's 15 s gate.
+- **Extension messaging is JSON, not structured clone** — use the tagged
+  codec (`__acEncVal`/`__acDecVal` in sw.js; decoder copy in file42) for
+  results/args: undefined, NaN/±Infinity/-0, BigInt, Date, RegExp, Map, Set
+  have sentinel tags (`"\u0000acT"`); circular values throw and __post sends
+  an error result. Object keys are decoded with Object.defineProperty (no
+  `__proto__` pollution).
+- **Object.prototype polyfills (file67) break truthiness checks on plain
+  objects in the SW.** `del`, `add`, `in`, `keep`, `includes`, `sc` and
+  `Symbol.iterator` exist on EVERY object (non-enumerable, so JSON.stringify
+  hides them!). NEVER test `obj.del`, `obj.add`, `Symbol.iterator in obj`
+  without hasOwnProperty or a strict value check: `if (msg.del === 1)` (the
+  acEvt relay broke for every event because `msg.del` was the inherited
+  delete-helper function!).
 - **XHR shim in the SW prelude** — fetch-backed; MUST expose
   `getResponseHeader`/`getAllResponseHeaders`/`responseURL` (file70 filename
   logic and saveURL need them).
@@ -369,13 +659,19 @@ intentionally). Full round-by-round narratives live in `Docs/archive/`
   `__acInjectCode` → `userScripts.execute` defaulted to the TOP frame. Now:
   `execMainWorld` uses `sender.frameId` (`injectDetails = {frameIds:[frameId]}`)
   and `__acInjectCode` (sw_prelude) supports `details.frameIds` — frameIds
-  and allFrames are MUTUALLY EXCLUSIVE in the target (`buildTarget()`). The
-  return path was already frame-correct (file42 posts `acMainWorldRes` to
-  its own window). Bundle rebuilt. mh_test B46.
+  and allFrames are MUTUALLY EXCLUSIVE in the target (`buildTarget()`).
+  Since 2026-12-28 the USER_SCRIPT world requests + receives the MAIN-world
+  injection privately via `__acUs:"mainWorld"` -> `__acHandleUserMainWorld`
+  (no window.postMessage). The old `execMainWorld` runtime branch is kept
+  for compatibility but is not reachable from a page (file42 window listener
+  removed). mh_test B46.
 - **`import` / `getFile('module')` (FIXED rounds 12-13)** —
-  `userScripts.configureWorld({csp: "script-src 'self' 'wasm-unsafe-eval'
-  blob: data:; object-src 'self'"})` + module namespace objects stashed on
-  `window` (`__acmod_*`) and transported as a marker.
+  `userScripts.configureWorld` relaxes the world CSP; since 2026-12-28 the
+  same call also sets `messaging: true` and adds `'unsafe-eval'`. Module
+  namespace objects of z-bundles stay local to the USER_SCRIPT world
+  (evaluated by __acResolve); they never cross chrome.runtime messaging.
+  __acEnsureWorld awaits a shared promise and sets the configured flag only
+  AFTER success (a failed configureWorld rejects execUserFunc with an error).
 - **`switchState` / storage wipe (FIXED round 18)** — `_Qj` (single
   storage-load choke point) must NEVER fabricate keys: a fabricated
   `customEntities={}` was written back by `_Mi`'s batched write and WIPED
@@ -403,6 +699,98 @@ intentionally). Full round-by-round narratives live in `Docs/archive/`
   `cb-undef|cb-val|cb-null`). Read `why=` + `h=` together:
   `lasterr:Could not establish connection` = no listener; `cb-ok` + `h=UNDEF`
   = listener answered sync; `timeout` = page busy/slow.
+- **advOpts.noJsApi ("Disable page scripting (JS API)", 2026-12-31): the own
+  document stays injectable and a page cannot claim it** — with the option on,
+  the worker side of the `chrome.tabs.executeScript` / `insertCSS` shim refuses
+  EVERY target except the tab that shows the extension's OWN page (the
+  `file71.html` popup, `_Fo`) — refusing that would break the popups, which are
+  extension documents. The exemption is decided by the WORKER alone:
+  `__acIsOwnExtensionTab(tabId, cb)` asks `chrome.tabs.get` itself and compares
+  the URL it gets against `'chrome-extension://' + chrome.runtime.id + '/'`.
+  Nothing in the message is consulted — a page writes whatever it likes into
+  `msg.url` / `msg.tabUrl` / `msg.origin`, so a caller-supplied URL buys
+  nothing — and the extension ID is part of the comparison, so another
+  extension's page is not exempt either. `chrome.runtime.lastError` is read so a
+  tab that closed mid-check simply counts as "not ours". The fast path is
+  `__acJsApiKnownOff()`: when the flag is already read and OFF (the shipped
+  default) the shim cases inject immediately and never ask `chrome.tabs.get`, so
+  a switch nobody uses costs no round trip and no guard timer on every action.
+  `mh_test` B74 counts the lookups (exactly one per shim message with the option
+  on, zero with it off); B75 asserts the decision never reads the message.
+- **advOpts.noJsApi takes effect only AFTER a tab is reloaded** — and the code
+  cannot do otherwise: `file42.js` reads the flag ONCE, inside the `advOpts`
+  read that the log switch already performs, and either installs the whole
+  bridge (window `message` listener, `chrome.runtime.onMessage` listener,
+  `window.FN` / `runInPageCtx`) or installs nothing. A content script cannot be
+  un-installed from a document that has already loaded it, and a content script
+  cannot block, so the decision must live INSIDE the read callback; if the read
+  fails (the `file23.html` sandbox world has no storage API) it FAILS OPEN and
+  installs — the worker gate is the enforcement, `file42` only avoids being
+  wired up. Consequence for the user: after turning the option ON every
+  already-open tab still has its bridge until it is reloaded, and after turning
+  it OFF every tab stays unbridged until it is reloaded; the switch never
+  reloads a tab, shows no dialog, and the Advanced Options notice is static text
+  only. The worker has no such lag — `__acJsApiGate` is refreshed by
+  `storage.onChanged`, and a call that arrives before the first read resolves is
+  QUEUED and replayed (never dropped, capped queue), so nothing injects blind.
+  Pins: `mh_test` B73 (four file42 worlds), B74 (deferral + replay), B77/B78
+  (the checkbox and its help text).
+- **advOpts.noJsApi: the prelude injection helpers were the paths the option could NOT see
+  (measured and fixed 2026-12-31).** The gate sits in front of the worker's runtime-message cases;
+  `__acExecScriptFile` / `__acInjectCode` and the `chrome.tabs.insertCSS` shim of `sw_prelude.js`
+  call `chrome.scripting` DIRECTLY, so with the option ON the hover probe still reached the page
+  (file70 `_wj` → the `chrome.tabs.executeScript` shim → `__acExecScriptFile` → `file43.js`) and no
+  marker line printed — `Test/ac_asifunfixed_test.js` arm W measured exactly that on the shipped
+  bytes. Fix: `sw.js` publishes the gate's three READ-ONLY accessors (`__acJsApiKnownOff` /
+  `__acIsOwnExtensionTab` / `__acJsApiGate`) on the worker global before
+  `importScripts("sw_core_bundle.js")` — function references only, the cached flag itself stays
+  private and its only writer remains `__acSetNoJsApi`; it is the same channel `_Zr` already uses
+  for `self.__acNoJsApi`, and the assignment runs once at boot before the bundle exists. The new
+  `__acJsApiGuardInject` (`sw_prelude.js`) then decides all three helpers before any
+  `chrome.scripting` call, with the rules every other path follows: known-OFF fast path (one
+  boolean call, no async work — the shipped default pays nothing); while the first `advOpts` read
+  has not resolved the call is QUEUED by `__acJsApiGate` and the replay re-enters the guard, so the
+  flag is re-read at run time and nothing injects blind (the bounded-wait pattern `_Zr` uses); the
+  own-origin exemption comes only from the worker's own `chrome.tabs.get` + `chrome.runtime.id`
+  (never a caller-supplied field); every refusal logs ONE marker line and answers its caller
+  exactly once. When the accessors are absent (a standalone harness that does not boot `sw.js`)
+  the guard stays transparent — that is what B46/B74 rely on. The `chrome.tabs.insertCSS` shim is
+  gated with path `insertCSSFile` on purpose: its only caller today (the file77 `include` action)
+  passes `{code}`, which the shim maps to an EMPTY files list, so no CSS reaches a page through it
+  either way — the gate makes the path honest, not alive. Pins: `mh_test` B79 (shipped gate +
+  shipped helpers in 6 vm scenarios; teeth by 14 in-process mutations, shipped bytes hash-identical
+  afterwards); the as-if-unfixed driver's `consults the option gate` line flipped false→true for
+  both helpers. `sw_prelude.js` is in the bundle list (`Docs/BUNDLE-BUILD.md`) — `sw_core_bundle.js`
+  rebuilt in the same change (`Test/cdp_bundle_sync.js` → `BUNDLE IN SYNC`).
+- **`mh_test` timer budget (2026-12-31): the hover-probe model watchdog is 1500 ms and the summary
+  gate 2000 ms (were 400/250).** That model's case chain only starts once the synchronous load has
+  drained the event loop, so a watchdog armed mid-load with a 400 ms deadline fires on a busy machine
+  before the chain's own timers get a slice — `Test/ac_pin_mutation_test.js` (which runs the harness 53
+  times under spawn/AV pressure) began showing its "never reached the end of its cases" collateral
+  FAILs on random cases the day the B79 prelude-gate pin landed (the real stall signal stays the
+  per-case 60 ms `awaitProbe` timeout; the watchdog is a last resort). If the tail of synchronous
+  pins grows again, raise the watchdog AND the summary gate TOGETHER — a watchdog that can fire
+  after the summary printed stops reporting into the verdict.
+- **The legacy page-post shapes prove NOTHING in this build (measured 2026-12-31) — stop using
+  them to test the page bridge ON/OFF.** With "Disable page scripting (JS API)" **OFF** (bridge
+  installed), posting `acUserApi`, `acMainWorld`, `acUserApiRes`, `acEvt` or `{funcCode}` from the
+  page stays silent, and `DOMDebugger.getEventListeners` reports **no `message` listener on
+  `window`** in the content-script world. Cause: the 2026-12-28 removal of the `window.postMessage`
+  relays, documented in the comment next to the relay block in `mv3-build/file42.js` (the
+  USER_SCRIPT world reaches the SW through `chrome.runtime.sendMessage` + a private port, so no
+  page-visible post is involved). Consequence: a test that claims to prove the bridge is on or off
+  by posting at the page is worthless in BOTH directions — silence is exactly what a healthy build
+  does here. The surfaces that do answer are `window.FN` / `window.runInPageCtx` (content-script
+  world; read them per `Docs/CDP-DEBUGGING.md`, a MAIN-world `Runtime.evaluate` cannot see them)
+  and the `__acUs` user-script channel, which is served by `onUserScriptMessage`, not by
+  `onMessage`.
+- **Measure content-script state ONLY on freshly created tabs (measured 2026-12-31).**
+  `file42.js` reads the option ONCE, when it loads, so a tab opened before the last extension
+  reload (or before the switch was changed) still carries the state of THAT load. Probing such a
+  tab today produced a false "the bridge is installed despite the option" reading. Rule: after the
+  reload, CREATE the tab (`Target.createTarget` / a fresh `tabs.create`), print its tabId, then
+  read the globals. An already-open tab can only tell you what the flag was when it loaded, and
+  that is not a property of the build on disk.
 
 ### Triggers & actions
 
@@ -633,6 +1021,45 @@ intentionally). Full round-by-round narratives live in `Docs/archive/`
   keeps working — then NO mouse trigger fires anywhere and a broken engine
   looks exactly like "this zone is not detected"). Always re-run a known-good
   control (wheel over the tab strip → trigger 44) before judging a zone.
+  ⚠ **"Known-good control" is only good for the config that defines it
+  (measured 2027-01-01).** That control is only known-good while the LOADED config
+  actually defines a gesture at that point: the engine DROPS a wheel that matches
+  no trigger, so a silent `0×750` proves nothing about the hook. Measured with the
+  user's own imported config — three notches over the tab strip with the cursor
+  verified in place (the helper log showed `table write: alive=1 zones=[12,4,1]`
+  and `__acTest.zoneAsk` answered `[12,4,1]`) produced **zero** 750, while the same
+  window's physical `Alt+wheel` produced 750 → `OK action=activateTabs`. Cause:
+  that config gates the wheel-scrolls-tabs gesture on the **omnibox** region, so
+  the tab strip was never a control there — and the user's own "the gesture works
+  for a couple of seconds and then stops" was this same config fact, not a defect.
+  Rule before blaming a dead hook: read `trigActList` from storage, pick a gesture
+  the loaded config really defines and the region its `preconds.mouseOver`
+  requires, and confirm the helper is writing the table (next bullet); only then is
+  a missing 750 evidence.
+  ⚠ **The 2.5 s zone keepalive is SILENT — the SW console cannot prove it runs**
+  (measured 2027-01-01). `sw.js` pings the helper over the `connectNative` port
+  (`setInterval(() => __acZoneAsk(300, true), 2500)`), which logs nothing; only the
+  first successful connect logs `zone helper connected: [...]`. The absence of
+  `type 335` (or of any zone line) in a console recording therefore says nothing
+  about the helper. The authoritative record is the helper's OWN log
+  (`%TEMP%\ac_zone_helper.log`, `table write: alive=1 zones=[...]`; marker file per
+  `Docs/BUILD-NATIVE.md` §A.5).
+  ⚠ **A zone probe needs the browser window FOCUSED** (measured 2027-01-01). While
+  the window is not in the foreground the helper's own-window gate answers `[0]`
+  for EVERY point — measured `[0]` over the tab strip, over the page and over the
+  toolbar alike, 0–10 ms each, which looks exactly like "the helper is broken".
+  Focusing the window in the same script that asks
+  (`chrome.windows.update(id, {focused: true})`) makes the identical points answer
+  `[15,4,1]` (y=96/104), `[12,4,1]` (y=112 — the tab strip), `[1]` (y=120/128) and
+  `[20,1]` (y=136). `Test/_probe_zonegrid.js` does not focus by itself: focus
+  first, then read its output.
+  ⚠ **Do not read 721/735/765 as input events — they are not** (measured
+  2027-01-01, `Docs/DECODE.md`): `721` = `_mj` window focus `{hWnd,noEvt}`, `735` =
+  `_Qg` window minimize state, `765` = `_0i` file/blob data. A burst of 721 lines
+  is automation focusing the window, not the user moving the mouse, and a `765`
+  next to a scripted wheel is a file-size answer, not evidence that the engine saw
+  the wheel. Trigger evidence is `750` (`_Hf`) only; raw-gesture evidence is `760`
+  (`_fo`).
   Live proof for the high regions: `trig 1: zones=[21,20,4,1] ∩ [21] →
   executing` (omnibox), `… [33,20,4,1] ∩ [33] …` (bookmark star),
   `… [30,20,4,1] ∩ [30] …` (menu button) and for menu items
@@ -1126,6 +1553,31 @@ intentionally). Full round-by-round narratives live in `Docs/archive/`
   targets only when the "Allow access to file URLs" toggle is ON (MV2
   parity). The gate is read ONCE per SW load — reload the extension after
   toggling. mh_test A4.
+- **A settings write is NOT synchronous with the click (measured 2026-12-31).** After unchecking
+  "Log service worker" on the options page, `chrome.storage.local` still read `logSw: true` for
+  more than 2 s. A probe that reads storage immediately after driving the UI therefore invents a
+  false "the UI does not persist" bug. Rule: after a UI click, POLL the storage read until the
+  value changes or a deadline expires, print the elapsed time, and only call it a finding when the
+  value never changes. (Same reason the shipped code treats `storage.onChanged` as the source of
+  truth rather than the click handler's return.)
+- **`Restore from file` asks Add / Replace / Cancel and writes NOTHING until it is answered
+  (measured 2026-12-31).** Handing a file to the file chooser is not an import: `main.html` opens a
+  `<dialog>` ("Choose what to do with the new settings", the `Add`/`Replace`/`Cancel` table) and
+  `chrome.storage.local` keeps the OLD values while it is open — measured as `advOpts` staying
+  absent after the file was accepted, and turning into the imported `{"noJsApi":true}` only after
+  `Replace` was clicked. Rule for any automation of the import: after `DOM.setFileInputFiles`,
+  poll the page for the dialog, click a real button, and only then read storage. `Save to file` was
+  measured in the same run to export a whole `chrome.storage.local` dump
+  (`<alias> settings (YYYY-MM-DD).acs`), which is why a new `advOpts` key travels with
+  export/import without any key list being touched.
+- **The `_Fo` popup callback fires on popup CLOSE, not on open (measured 2026-12-31).** A check
+  that waits for the `_Fo` / `__acMv3Popup` callback timed out after 15 s while the `file71.html`
+  window had in fact been created and correctly filled. Cause: the callback is resolved by
+  `__acResolvePopup`, which runs on the popup's `acPopupResult` answer — i.e. when a button is
+  pressed and the window closes (see `Docs/DECODE.md`, `_Fo` / `__acResolvePopup`). Rule for
+  automated popup checks: assert on the CREATED window and its content, then CLOSE it (press the
+  button / `chrome.windows.remove`) and only then wait for the callback; a window that is left on
+  screen can never produce the answer, so such a run scores a working popup as a hang.
 
 ### Actions (misc)
 
@@ -1134,7 +1586,7 @@ intentionally). Full round-by-round narratives live in `Docs/archive/`
   `OK`, only a telemetry `[AC-TEL] event=error` (invisible while telemetry was off; the sender was
   removed 2026-10-11). Reproduced with
   a PHYSICAL hotkey on Canary 156, on a `data:` page AND on `https://example.org` - so it is NOT
-  about non-site tabs. Root cause (CONFIRMED by a direct SW probe 2026-10-09): `_E` (file95.js) read
+  about non-site tabs. Root cause (confirmed by a direct SW probe 2026-10-09): `_E` (file95.js) read
   the selection-as-HTML through `_Uu` (file67.js), whose FIRST statement is
   `if (a instanceof DocumentFragment) return a;` - `DocumentFragment` is not a global in a service
   worker, so it threw `ReferenceError: DocumentFragment is not defined` BEFORE reaching its
@@ -1402,4 +1854,68 @@ intentionally). Full round-by-round narratives live in `Docs/archive/`
   needed again, re-add it deliberately.  View (`viewSttgs` → new tab `main.html?file=…`, the in-tab Settings
   File Editor dialog) already worked (MV2 semantics — "examine in a
   separate window"). mh_test B47/B49.
+
+### Debug browser & extension state (CDP)
+
+- **`Test/cdp_ext_reload.js` can leave the extension DISABLED, and Chrome 162 offers no UI way
+  back (measured 2026-12-31, Chrome Dev `162.0.8222.0`).** Symptom, read directly after that tool
+  ran: `chrome.developerPrivate.getExtensionInfo` answered `state:"DISABLED"` with
+  `disableReasons.unsupportedDeveloperExtension: true`, `/json/list` had no `service_worker` target
+  for the id, and every live probe afterwards reported "the extension did not answer" — which reads
+  like a dead build, not like a switched-off item. What the reload tool itself does is only click
+  the card's Reload button; the cause of the DISABLED state was not established, only the state
+  and the recovery were measured.
+  Proven dead ends on this build, so nobody re-tries them:
+  `chrome.developerPrivate.updateExtensionConfiguration` REJECTS `isEnabled`, `enabled`, `active`,
+  `isActive`, `status`, `state`, `isDisabled` and `disabled`;
+  `chrome.developerPrivate.updateProfileConfiguration` accepts ONLY `inDeveloperMode` (everything
+  else is refused); clicking the card's `#toggle` in the `chrome://extensions` shadow DOM did
+  nothing at all.
+  What WORKS, measured the same day: from a `chrome://extensions` target call
+  `chrome.developerPrivate.updateProfileConfiguration({inDeveloperMode: true})`, then issue the
+  browser-level CDP `Extensions.loadUnpacked` with the path of this repo's `mv3-build/` — the item
+  comes back `state:ENABLED` and a `service_worker` target for `<id>/sw.js` appears. That is what
+  `Test/cdp_ext_enable.js` now automates (report the state Chrome really holds, apply that
+  recovery, then verify the target). Prefer it over hand-run steps, and over `chrome.runtime.reload()`
+  or `developerPrivate.reload()`, which need a worker the disabled item does not have.
+  Related rule (already documented above): a missing SW target is not a product result — an evicted
+  worker and a disabled item look identical from `/json/list`, so print the `developerPrivate`
+  state before believing any live run.
+- **Machine-local paths do not belong in the published record (2027-01-01).** Live-run records
+  used to quote the operator's real paths verbatim — 34 lines across `Test/LIVE-BASELINE.md`,
+  `Test/ac_api_conformance.report.md`, `Test/ac_api_conformance.findings.md`,
+  `Test/ac_api_conformance.baseline.json`, `Test/cdp_api_test_run.js`,
+  `Test/cdp_dialog_proof.js`, `Test/cdp_v6_nested_test.js` and `Test/FullDump.java` — so every
+  pushed run log also published the Windows account name. Rule: a captured command line keeps its
+  shape but writes the scratch root as `%TEMP%\opencode` and the checkout as `<repo>`; a tool that
+  actually needs a path derives it (`process.env.TEMP || require('os').tmpdir()`) instead of
+  hard-coding one. Captured output strings stay verbatim apart from this prefix, so a quoted verdict
+  line still matches what the tool printed. ⚠ When the record is JSON the replacement must keep the
+  backslashes doubled (`%TEMP%\\opencode`) — `node --check` cannot see that breakage, `JSON.parse`
+  catches it; the baseline file is the one place where escaped paths live.
+
+### Publishing to GitHub (measured 2027-01-01, `gh` current build)
+
+- **A pull request cannot be deleted programmatically and, once its head branch is recreated, it
+  cannot be reopened either.** `DELETE repos/<owner>/<repo>/pulls/<n>` answers `404`, the GraphQL
+  mutation list has `closePullRequest` / `archivePullRequest` / `deletePullRequestReview` but NO
+  `deletePullRequest`, and after the head branch was deleted and re-pushed both
+  `reopenPullRequest` and `PATCH repos/…/pulls/<n> {"state":"open"}` fail — REST answers 422 with
+  `state cannot be changed. The fix/<branch> branch was force-pushed or recreated`. Practical
+  consequence: decide the branch name BEFORE opening the PR; "close, delete branch, reopen the same
+  PR" is a one-way door. The reachable-by-anyone maximum is close + archive + delete the branch,
+  which leaves `refs/pull/<n>/head` and the commit SHAs public (plus every fork already fetched).
+- **`refs/pull/<n>/head` only moves while the PR is OPEN.** A force-push to the head branch of a
+  closed PR updates `refs/heads/<branch>` but leaves the PR ref — and therefore the PR's file list —
+  on the old commit. Re-cut a published branch as a fresh branch with a fresh PR instead.
+- **GitHub computes the PR file list from the merge-base, not from the current base tip.** A branch
+  cut from a STALE local `master` therefore shows every file the base has merged since that merge-base
+  as ADDED/MODIFIED in "Files changed" (measured: 94 files listed vs 84 really ours, because
+  `master` had merged PR #22 on top of the local tip). It does not revert anything — a 3-way merge
+  matches content — but it makes the review unreadable. Fix without touching the tree: re-parent the
+  exact tree onto `origin/master` with
+  `git commit-tree $(git rev-parse '<commit>^{tree}') -p origin/master -F <msgfile>` and force-push
+  the result; verify first that no base file is missing from the tree
+  (`git diff --name-status --diff-filter=D origin/master <commit>` must be empty), otherwise the
+  re-parent silently drops it.
 
