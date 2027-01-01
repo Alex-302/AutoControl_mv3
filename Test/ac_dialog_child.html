@@ -1,0 +1,52 @@
+<!doctype html>
+<!--
+  ac_dialog_child.html — TEST FIXTURE (not part of the build): the child/grandchild
+  frame of Test/ac_dialog.html (driver: Test/cdp_dialog_proof.js).
+
+  Query parameters:
+    tag=NAME      written to data-ac-tag on <html> by THIS frame's own script. The
+                  extension-side alert reads it back through the DOM, because a
+                  runInFrames / user-script world cannot read a MAIN-world window
+                  property (measured 2026-12-29, LIVE-BASELINE.md §15.4) while the DOM
+                  is shared — the DOM attribute is therefore the honest identity channel.
+    depth=N       self-declared nesting depth, also written to data-ac-depth. The driver
+                  compares it against Chrome's Page.getFrameTree depth.
+    embed=1       creates ONE nested frame (tag=grandchild, depth=N+1). Exactly one child
+                  per level, so each injection case produces exactly one dialog.
+    noalert=1     SUPPRESSES this document's own DECOY alert. Used for the "is the transport
+                  still alive while a dialog is held" control tab: an un-dismissed blocking
+                  alert in that tab would stall its file42 and make the control look stuck.
+
+  Like the top frame, it sets a MAIN-world sentinel and fires its own DECOY alert.
+-->
+<html><head><meta charset="utf-8"><title>ac-dialog-child</title></head>
+<body style="margin:0;font:13px sans-serif;background:#fff">
+<div style="padding:6px">child frame <b id="tag">?</b> (depth <b id="depth">?</b>)</div>
+<script>
+(function () {
+  var q = new URLSearchParams(location.search);
+  var TAG = q.get('tag') || 'unnamed';
+  var DEPTH = q.has('depth') ? Number(q.get('depth')) : 1;
+  document.documentElement.setAttribute('data-ac-tag', TAG);
+  document.documentElement.setAttribute('data-ac-depth', String(DEPTH));
+  window.__AC_PAGE_SENTINEL = 'PAGE-SENTINEL-' + TAG + '-' + Date.now();
+  document.getElementById('tag').textContent = TAG;
+  document.getElementById('depth').textContent = String(DEPTH);
+  if (q.get('embed') === '1') {
+    var f = document.createElement('iframe');
+    f.id = 'c2';
+    f.style.cssText = 'display:block;width:560px;height:260px;border:2px solid #c60;margin:6px;background:#fff';
+    f.src = 'ac_dialog_child.html?tag=grandchild&depth=' + (DEPTH + 1);
+    document.body.appendChild(f);
+  }
+  if (q.get('noalert') !== '1') {
+    try {
+      window.__acDecoyNonce = 'd' + Math.random().toString(36).slice(2);
+      alert('AC-DECOY|' + TAG + '|nonce=' + window.__acDecoyNonce + '|href=' + location.href + '|writtenBy=page-script');
+    } catch (e) {}
+  } else {
+    window.__acDecoyNonce = 'suppressed';
+  }
+})();
+</script>
+</body></html>

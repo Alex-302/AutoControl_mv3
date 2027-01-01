@@ -1,0 +1,84 @@
+<!-- ac_api_fixture.html - the suite-owned host page for Test/ac_api_conformance.js (the conformance
+     suite for the original authors' ACtl JS API). ASCII only. The block comment in <body> explains
+     why the suite needs a page of its own and what each ?mode= is for. -->
+<!doctype html>
+<html data-ac-tag="top">
+<head>
+  <meta charset="utf-8">
+  <title>AC-API-CONF fixture</title>
+</head>
+<body>
+  <!-- ============================================================================
+       ac_api_fixture.html - the host page for Test/ac_api_conformance.js.
+
+       WHY it exists: the conformance suite drives the ACtl API through the real
+       Run Script transport, so it needs a page of its own. Every page the suite
+       touches carries "acApiConfRun=<runId>" in its URL: that marker is how the
+       suite closes ONLY its own tabs at teardown, and how it proves a result came
+       from a page it opened itself.
+
+       Modes (query string), all in this one file so the suite owns one fixture:
+         ?mode=bare      plain page (default) - paste target + MAIN-world marker
+         ?mode=frames    builds a KNOWN frame tree (2 children, each with 1 grandchild)
+         ?mode=slow      loads /slowimg, so "tabLoadEnd" happens ~900 ms late
+         ?mode=histA / ?mode=histB  two distinct history entries for #goBackTabs
+
+       What the suite reads from here (evidence, not assumptions):
+         window.__acConfPageMarker  set by the PAGE script (MAIN world only)
+         window.__acConfLoads       load counter kept in localStorage
+         #acPasteTarget             value received by the #clpbrdPaste action
+         [data-ac-tag]              per-frame tag, self-reported by each frame
+       Writes: nothing outside the page. localStorage keys are namespaced by runId.
+      ============================================================================ -->
+  <h1>AC-API-CONF fixture</h1>
+  <p id="acModeLabel">mode=bare</p>
+  <input id="acPasteTarget" type="text" size="40" placeholder="paste target">
+
+  <!-- MAIN-world script: proves the page context is separate from the USER_SCRIPT
+       world. An AutoControl script must NOT see this global (docs: Script Isolation). -->
+  <script>
+    (function () {
+      var q = new URLSearchParams(location.search);
+      var mode = q.get('mode') || 'bare';
+      var run = q.get('acApiConfRun') || 'norun';
+      document.getElementById('acModeLabel').textContent = 'mode=' + mode + ' run=' + run;
+      window.__acConfPageMarker = 'MAIN-' + mode + '-' + run;
+      try {
+        var k = run + ':loads:' + mode;
+        window.__acConfLoads = (parseInt(localStorage.getItem(k) || '0', 10) || 0) + 1;
+        localStorage.setItem(k, String(window.__acConfLoads));
+        window.__acConfLoadKey = k;
+      } catch (e) { window.__acConfLoads = -1; }
+
+      if (mode === 'frames') {
+        // Fixed, known frame tree: two children at depth 1, one grandchild at depth 2.
+        ['childA', 'childB'].forEach(function (n) {
+          var f = document.createElement('iframe');
+          f.src = 'ac_api_fixture.html?mode=frame&acApiConfRun=' + encodeURIComponent(run) + '&tag=' + n;
+          f.style.width = '300px'; f.style.height = '120px';
+          document.body.appendChild(f);
+        });
+      }
+      if (mode === 'frame') {
+        document.documentElement.setAttribute('data-ac-tag', q.get('tag') || 'frame');
+        // ONE level only: a frame named "childA-deep" must not create another frame, or the
+        // tree grows until the page drowns (measured ~212 frames in an earlier revision of
+        // this fixture, which made the runInFrames frame-count case unjudgeable).
+        var tag = q.get('tag') || 'frame';
+        if (!/-deep$/.test(tag)) {
+          var deep = document.createElement('iframe');
+          deep.src = 'ac_api_fixture.html?mode=frame&acApiConfRun=' + encodeURIComponent(run) +
+                     '&tag=' + encodeURIComponent(tag) + '-deep';
+          deep.style.width = '200px'; deep.style.height = '80px';
+          document.body.appendChild(deep);
+        }
+      }
+      if (mode === 'slow') {
+        var img = document.createElement('img');
+        img.src = '/slowimg?acApiConfRun=' + encodeURIComponent(run) + '&cb=' + Date.now();
+        document.body.appendChild(img);
+      }
+    })();
+  </script>
+</body>
+</html>

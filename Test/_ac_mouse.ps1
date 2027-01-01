@@ -1,3 +1,15 @@
+# _ac_mouse.ps1 - injects ONE mouse action into the Chrome SxS window with mouse_event/SetCursorPos: rmb (optionally DRAGGED = gesture start), lmb, move to x,y, or wheel notches.
+#
+# WHY: the input half of the trigger/gesture tests. It first foregrounds the SxS window whose title
+# matches -TitleFilter (AppActivate + an ALT-hold to bypass the foreground lock, verified through
+# GetForegroundWindow with retries), then performs the action at the CURRENT cursor position, or moves
+# the cursor with -Action move. A right-button press can be turned into a drag (-DragPx over
+# -DragSteps steps) because a gesture needs movement between down and up; -Delta/-Ticks drive the
+# wheel. Injected input is accepted only when the engine does not ignore it (advOpts.ignInjInp).
+#
+# Usage:
+#   powershell -File Test\_ac_mouse.ps1 [-Action rmb|lmb|move|wheel] [-X N] [-Y N] [-HoldMs MS] [-DragPx N] [-DragSteps N] [-Delta N] [-Ticks N] [-TitleFilter SUBSTR]
+# Exit: prints "fg OK", "cursor at ..." and "OK <action> done" (exit 0); exit 1 = no SxS window (or move without -X/-Y), exit 2 = the window never became foreground.
 param(
   [string]$Action = "rmb",   # rmb = right-button click | lmb = left click | move = move mouse to x,y | wheel = scroll
   [int]$X = -1,              # move target x (absolute screen)

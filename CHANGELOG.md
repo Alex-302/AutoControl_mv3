@@ -220,6 +220,21 @@
 - The script bridge is now a static content script — Chrome guarantees
   exactly one instance per tab, with a self-healing guard for stale
   instances after extension reloads.
+- **"Disable page scripting (JS API)" (2026-12-31)** — a new checkbox in
+  Options → Advanced Options. While it is ticked the extension puts no code of
+  its own into web pages: its content-script file still runs on every page load,
+  but it installs nothing — no page globals, no `window` message listener, no
+  injected element. Run Script in a page, `ACtl.runInPageCtx` and any other
+  injection into a page's main world, script and stylesheet injections routed
+  through the extension's own compatibility shims (including the hover-detection
+  file the worker injects into the page under the cursor), the page-side bridge
+  and the site bridge (the Import/View helper on the AutoControl pages) all
+  stay closed, and every refusal is reported once in the service-worker console
+  instead of failing silently. Hotkeys, mouse gestures, toolbar buttons, the
+  native component and the settings page keep working — they never enter a
+  page. The switch never reloads a tab, so it takes effect **after a tab is
+  reloaded**: after turning it on, reload every tab, and do the same after
+  turning it off. Off by default; no extension reload is needed either way.
 
 #### Triggers & actions
 
@@ -513,6 +528,36 @@
 
 #### Scripting engine
 
+- **Scripting bridge (2026-12-28): the ACtl API moved to extension-private channels.**
+  The content bridge used to answer `window.postMessage` messages any page could post
+  (`acUserApi`, `acMainWorld`, `acEvt`, `acUserApiRes`), so a site could call the API and
+  read the answers. It now uses `chrome.runtime.onUserScriptMessage` /
+  `onUserScriptConnect` (with `configureWorld({messaging:true})`), a private port for
+  ACtl.on/off events and `chrome.tabs.sendMessage` for script results; Z-bundles evaluate
+  locally in the USER_SCRIPT world and values cross as tagged JSON. Live-verified in
+  Chrome Dev 162.0.8222.0 (Windows): a page-side post gets no answer and changes nothing,
+  `Test/SCRIPTING-API-TEST.js` 23/23.
+- **Hardening (2026-12-29): the surfaces the bridge fix left open were closed.** Four
+  follow-ups, none of them reachable from an ordinary web page. Internal messages are
+  accepted only from this extension (the worker, the content bridge and the settings-page
+  handlers all check the sender; companion toolbar buttons arrive on the external channel
+  and are unaffected). The script-sandbox page `file23.html` is no longer web-accessible
+  and filters its inbound messages by a per-document token. The hover-element probe answers
+  only a probe it issued a token for, and `ACtl.runInPageCtx(func)` only a per-call token,
+  with an answer that never arrives now reported as a timeout instead of a `TypeError`.
+  Re-enabling **Allow user scripts** no longer needs a page reload or a worker restart
+  (recovery can still take up to a minute).
+- **Scripting bridge (2026-12-31): the last two channels that crossed the page were made
+  private.** `ACtl.runInPageCtx(func)` runs the user function inside its own injection and
+  returns its value as the injection's completion value, so a page hooking
+  `window.postMessage` can neither break the call nor fake its result; returning
+  `undefined` still resolves `undefined` and a throw still reports a usable message. The
+  hover-element probe answers over `chrome.runtime`, and its frame depth comes from a
+  capability table the worker owns, so a page can no longer **name** the depth a report
+  occupies — it has to produce a capability it could not observe. What a page can still do
+  inside its own subtree is win a hop and choose the point that hop is measured at; the
+  exact boundary is in `Docs/GOTCHAS.md`, the live observations in `Test/LIVE-BASELINE.md`.
+  Offline: `mh_test` pins B68/B69, teeth proven by `Test/ac_pin_mutation_test.js`.
 - Scripts failed with "ACtl is not defined"; several APIs crashed or hung
   (callback-style internals misused as promises, the download shim missing
   response headers, complex results — screenshots, events, tab info — lost
@@ -786,6 +831,11 @@
   screenshots were never archived — the player could only spin on a missing
   image. The three entries now open the matching pages of the site mirror
   (triggers, hover-sensitive shortcuts, determining the hovered element).
+- `README.md` §3.1: the **"Allow user scripts"** row no longer promises a MAIN-world eval
+  fallback when the toggle is off — the Run Script action then only reports
+  *"userScripts API unavailable"*, and the toggle governs just one thing: running **your**
+  code inside web pages. The extension's own worker, settings page and content script, and
+  the native half (hotkeys, gestures, clipboard) keep working without it.
 
 #### Diagnostics
 
@@ -811,6 +861,31 @@
   fix is a byte patch of the engine plus a small external classifier, so it
   must be installed on top of the normal native installation.
 - "Run code in page" nested inside a subframe function executes in the top
-  frame (rare compound scenario).
+  frame (rare compound scenario). Measured and root-caused 2026-12-29: Chrome does
+  report the subframe, the extension drops the frame when routing the call, so the
+  code runs in the top document — the pre-fix wording of this note ("fixed
+  2026-08-12") was wrong.
+- "Include script/URL" called from inside a subframe does nothing and never
+  completes: the request is tab-scoped and frame-less, so the caller waits forever
+  (measured; `Docs/GOTCHAS.md`).
+- The "element under the cursor" answer is private, its request is not: a page
+  that observes the request aimed at its own child frame can re-post it and so
+  decide which report wins for that step, and it still chooses what its own DOM
+  reports. The result is confined to that tab and is spoofing, not code injection
+  (measured 2026-12-31; `Docs/GOTCHAS.md`).
+- A script scoped to **background** can run code but cannot use the API: in the
+  offscreen sandbox `ACtl` is present and complete, yet every call waits forever
+  (measured 2026-12-31 with `node Test/ac_api_conformance.js`: `getTabIds`,
+  `getTabInfo`, `sleep`, `var`, `runInPageCtx` all time out). The request reaches
+  the worker and the handler runs, but the worker calls it with a stand-in event
+  whose reply channel is an empty function, so the computed answer is discarded and
+  the caller never settles. Port gap: MV2's same handler was fed a real event
+  source. Root cause, measurements and acceptance criteria:
+  `Docs/TODO-background-actl-hang.md`.
+- Putting **HTML on the clipboard from a script** (`ACtl.setClipboard({html})`) fails:
+  the worker has no document APIs, so the call reports `DOMParser is not defined` and
+  the read side refuses the format. Text and image variants work. The code is
+  unchanged from the original; the original ran it where document APIs exist
+  (measured 2026-12-31; `Docs/FEATURES-MV3.md` §7 row 20).
 - Scripts cannot run on protected pages (platform restriction, same in MV2);
   a hint is shown.

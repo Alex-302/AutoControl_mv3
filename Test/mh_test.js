@@ -677,18 +677,122 @@ setTimeout(() => {
   check('file48.js: n() fallback timeout is 6000ms', n6000Ok && noN1500 && noN4000 && noN8000,
     'has6000=' + n6000Ok + ' no1500=' + noN1500 + ' no4000=' + noN4000 + ' no8000=' + noN8000);
 }
-// B4. file42.js double-delivery dedups: __acOnce (acUserApi/acMainWorld
-// dedup, 30s TTL) and __acFnDedup (share the in-flight promise for
-// identical z-bundle evals, 2s window) — both protect against duplicate
-// message processing from the SW (dedup key still racing the 15s LRU).
+// B4. file42.js double-delivery dedup + the 2026-12-28 bridge fix:
+// __acFnDedup (share the in-flight promise for identical z-bundle evals)
+// stays. The page-reachable window.postMessage relays for acUserApi /
+// acMainWorld / acUserApiRes / acEvt are REMOVED (any web page could post
+// them and call ACtl). USER_SCRIPT <-> SW now uses chrome.runtime messaging
+// (onUserScriptMessage) + a private port (onUserScriptConnect).
 {
   const f42 = fs.readFileSync(path.join(MV3, 'file42.js'), 'utf8');
-  const onceOk = /__acOnce/.test(f42);
+  const sw = fs.readFileSync(path.join(MV3, 'sw.js'), 'utf8');
   const fnDedupOk = /__acFnDedup/.test(f42);
-  const noApiDedup = !/__acApiDedup/.test(f42); // rolled back 2026-08-06 (hung jsCode promises)
-  check('file42.js: __acOnce + __acFnDedup present (no __acApiDedup)',
-    onceOk && fnDedupOk && noApiDedup, 'once=' + onceOk + ' fnDedup=' + fnDedupOk +
-    ' noApiDedup=' + noApiDedup);
+  const noApiDedup = !/__acApiDedup/.test(f42);
+  const noOldDedup = !/__acOnce/.test(f42) && !/__acSeen/.test(f42);
+  const f42Clean = !/d\.type\s*==\s*["']acUserApi["']/.test(f42) &&
+    !/d\.type\s*==\s*["']acMainWorld["']/.test(f42) &&
+    !/postMessage\(\{\s*type:\s*["']ac(UserApiRes|MainWorldRes|Evt)["']/.test(f42) &&
+    // the only remaining window message listener is the chrome-less sandbox fallback
+    (f42.match(/window\.addEventListener\("message"/g) || []).length === 1 &&
+    f42.includes('if(y)window.addEventListener("message"');
+  const swClean = !/window\.postMessage\(\{\s*type:\s*["']ac(UserApi|MainWorld|Evt|UserApiRes|MainWorldRes)["']/.test(sw) &&
+    !/addEventListener\(\s*["']message["']\s*,\s*function\s*\(\s*ev\s*\)\s*\{[^}]{0,300}["']acEvt["']/.test(sw);
+  const swNew = sw.includes('chrome.runtime.onUserScriptMessage.addListener') &&
+    sw.includes('chrome.runtime.onUserScriptConnect.addListener') &&
+    sw.includes('messaging: true') &&
+    sw.includes('__acEnsureWorld().then') &&
+    sw.includes('acEvtToUserScript') &&
+    sw.includes('execUserFuncResult') &&
+    sw.includes('__acUsExecPending');
+  const f42New = f42.includes('__acExecPending') &&
+    f42.includes('__acDecVal') &&
+    f42.includes('execUserFuncResult') &&
+    f42.includes('acEvtToUserScript') &&
+    f42.includes('__acExecPending.set(id2, respond)') &&
+    f42.includes('m.runtime.lastError');
+  check('file42/sw 2026-12-28 bridge fix: page window-message relays removed; runtime messaging + private port used; __acFnDedup kept (no __acOnce)',
+    fnDedupOk && noApiDedup && noOldDedup && f42Clean && swClean && swNew && f42New,
+    'fnDedup=' + fnDedupOk + ' noApiDedup=' + noApiDedup + ' noOldDedup=' + noOldDedup +
+    ' f42Clean=' + f42Clean + ' swClean=' + swClean + ' swNew=' + swNew + ' f42New=' + f42New);
+  // Tagged codec round-trip (SW encoder + SW decoder) and parity marker in
+  // file42's decoder. JSON messaging must preserve undefined/NaN/-0/Date/
+  // Map/Set/BigInt and must reject circular values (__post turns that into
+  // an error result instead of a silent hang).
+  const extractFn = (src, name) => {
+    const start = src.indexOf('function ' + name);
+    if (start < 0) return '';
+    let i = src.indexOf('{', start), depth = 0;
+    for (let k = i; k < src.length; k++) {
+      if (src[k] === '{') depth++;
+      else if (src[k] === '}') { depth--; if (depth === 0) return src.slice(start, k + 1); }
+    }
+    return '';
+  };
+  const encSrc = extractFn(sw, '__acEncVal');
+  const decSrc = extractFn(sw, '__acDecVal');
+  let codecOk = false, codecDetail = 'no-src';
+  try {
+    const rt = vm.runInNewContext(encSrc + ';\n' + decSrc + `;
+      (() => {
+        const enc = __acEncVal, dec = __acDecVal;
+        const m = new Map([['a', undefined], ['b', NaN]]);
+        const s = new Set([1, undefined]);
+        const o = { a: undefined, b: [undefined, 1], d: new Date(1234567) };
+        const out = {};
+        out.u = dec(enc(undefined)) === undefined;
+        out.nan = Number.isNaN(dec(enc(NaN)));
+        out.inf = dec(enc(Infinity)) === Infinity;
+        out.ninf = dec(enc(-Infinity)) === -Infinity;
+        out.neg0 = Object.is(dec(enc(-0)), -0);
+        out.big = dec(enc(12345678901234567890n)) === 12345678901234567890n;
+        const dm = dec(enc(m)); out.map = dm instanceof Map && dm.get('a') === undefined && Number.isNaN(dm.get('b'));
+        const ds = dec(enc(s)); out.set = ds instanceof Set && ds.has(1) && ds.has(undefined) && ds.size === 2;
+        const do_ = dec(enc(o)); out.obj = do_.a === undefined && do_.b[0] === undefined && do_.b[1] === 1 && do_.d instanceof Date && do_.d.getTime() === 1234567;
+        out.re = dec(enc(/ab/gi)).source === 'ab';
+        out.proto = (() => {
+          const p = dec(JSON.parse('{"__proto__":{"x":1},"a":2}'));
+          return p.a === 2 && ({}).x === undefined && Object.prototype.hasOwnProperty.call(p, '__proto__');
+        })();
+        let cyc = null; try { const c = {}; c.self = c; enc(c); } catch (e) { cyc = true; }
+        out.cycle = cyc === true;
+        return out;
+      })()`, {});
+    codecOk = Object.values(rt).every(v => v === true);
+    codecDetail = JSON.stringify(rt);
+  } catch (e) { codecDetail = 'ERR ' + (e && e.message || e); }
+  // file42 decoder parity: decode SW-encoded payloads with file42's own copy.
+  let f42DecOk = false, f42DecDetail = 'no-src';
+  try {
+    const st = f42.indexOf('const __acDecVal=function(v){');
+    let f42DecSrc = '';
+    if (st >= 0) {
+      let i = f42.indexOf('{', st), depth = 0;
+      for (let k = i; k < f42.length; k++) {
+        if (f42[k] === '{') depth++;
+        else if (f42[k] === '}') { depth--; if (depth === 0) { f42DecSrc = f42.slice(st, k + 1); break; } }
+      }
+    }
+    if (f42DecSrc) {
+      const rt2 = vm.runInNewContext(encSrc + ';\n' + f42DecSrc + `;
+        (() => {
+          const enc = __acEncVal, dec = __acDecVal;
+          return dec(enc(undefined)) === undefined &&
+            Number.isNaN(dec(enc(NaN))) &&
+            Object.is(dec(enc(-0)), -0) &&
+            dec(enc(new Date(77))) instanceof Date &&
+            dec(enc(new Map([['k', undefined]]))) instanceof Map &&
+            dec(enc([1, undefined])).length === 2;
+        })()`, {});
+      f42DecOk = rt2 === true;
+      f42DecDetail = String(rt2);
+    }
+  } catch (e) { f42DecDetail = 'ERR ' + (e && e.message || e); }
+  const f42Dec = f42.includes('const __acDecVal=function(v)') &&
+    f42.includes('tag==="u"') && f42.includes('tag==="m"') && f42.includes('tag==="s"') &&
+    f42.includes('Object.defineProperty(out,k');
+  check('2026-12-28 tagged codec: SW round-trip (undefined/NaN/-0/Date/Map/Set/BigInt/proto/circular) + file42 decoder round-trip',
+    codecOk && f42Dec && f42DecOk, 'codec=' + codecOk + ' f42Dec=' + f42Dec + ' f42DecOk=' + f42DecOk +
+    ' ' + codecDetail + ' f42=' + f42DecDetail);
 }
 // B5. 2026-08-06 F()-path diagnostics: n() retry-reason logging (why= +
 // chrome.runtime.lastError at callback time — distinguishes "no listener"
@@ -889,7 +993,7 @@ setTimeout(() => {
 {
   const sw = fs.readFileSync(path.join(MV3, 'sw.js'), 'utf8');
   const noOpOk = /if \(g === "funcExecLstnr"\) \{/.test(sw) &&
-    /window\.removeEventListener\("message", hnd\);/.test(sw);
+    /if \(g === "funcExecLstnr"\) \{\s*c\(\{\}\);\s*return;\s*\}/.test(sw);
   const proxyOk = /AC-MV3-PROXY/.test(sw) &&
     /window\[N\]=F/.test(sw) &&
     /\{response:r,funcName:N\}/.test(sw) &&
@@ -1778,48 +1882,153 @@ vm.runInContext(`
     'calls=' + calls.length + ' unprefixed=' + unprefixed);
 }
 
-// B46. runInPageCtx inside runInFrames → own frame (2026-08-12,
-// FEATURES-MV3.md §7-5 follow-up): a subframe's runInPageCtx used to run in
-// the TOP frame — file42 relayed acMainWorld without a frame id, sw.js
-// execMainWorld passed {} to __acInjectCode → userScripts.execute defaulted
-// to frame 0. Fix: sw.js uses sender.frameId (injectDetails), __acInjectCode
-// (prelude) supports details.frameIds (frameIds and allFrames are mutually
-// exclusive in the target). The return path was already frame-correct
-// (file42 posts acMainWorldRes to its own window).
+// B46. runInPageCtx frame routing — BEHAVIOURAL pin (rewritten 2026-12-29).
+// HISTORY / WHY REWRITTEN: this check used to be seven string greps ('injectDetails',
+// 'frameIds: [frameId]', "' frame=' + frameId", the prelude's buildTarget strings) plus a
+// runtime block that only CONSOLE.LOGGED its result and never asserted it. A grep proves a
+// line exists, not that it decides anything — measured: with a regression applied that pins
+// the handler's frameId to 0 (the exact behaviour Chrome shows on screen) mh_test stayed
+// '[PASS] B46', because every grepped string is still in the file.
+// The live measurement (Test/cdp_frameid_probe.js + Test/ac_probe_build.js, Chrome Dev
+// 162.0.8222.0, logs %TEMP%\opencode\probe_head_child1.log and probe_pre_child1.log, recorded
+// in Test/LIVE-BASELINE.md §17) is: a subframe's ACtl.runInPageCtx is served by code injected
+// into the TOP frame — the dialog text carries href=…/ac_dialog.html and tag=top, its CDP
+// frameId is the top frame's, and the SW logs [AC-MV3-EXEC-MAIN] res=object frame=0 while
+// sender.frameId=16 proves Chrome delivered the child frame on the request. The same run on
+// 09c7e93 (before the V2–V7 hardening bd2d4fe) is identical, and the three functions that own
+// the decision (__acHandleUserApi, __acHandleUserMainWorld, __acInjectCode) are byte-identical
+// between those revisions → the behaviour is PRE-EXISTING, not a regression, and the
+// FEATURES-MV3.md §7-5 "fixed 2026-08-12" claim described a branch the shipped ACtl path
+// never enters (the ACtl API channel carries no frame at all, so the bundle always asks for
+// the tab, and the MAIN-world request is issued by the frame-0 dispatcher).
+// WHAT THIS PIN DOES INSTEAD: it extracts the SHIPPED functions out of the SHIPPED files
+// (sw.js, sw_prelude.js), runs them in-process against stub chrome.userScripts/scripting, and
+// asserts the TARGET OBJECT they hand to Chrome. Teeth are proven by
+// Test/ac_pin_mutation_test.js cases 'b46-mainworld-ignores-sender-frame' and
+// 'b46-api-channel-carries-frame' (each regression must flip exactly one check to [FAIL]).
 {
-  const sw = fs.readFileSync(path.join(MV3, 'sw.js'), 'utf8');
-  const pre = fs.readFileSync(path.join(MV3, 'sw_prelude.js'), 'utf8');
-  const srcOk = sw.includes('injectDetails') && sw.includes('frameIds: [frameId]') &&
-    sw.includes("' frame=' + frameId") &&
-    pre.includes('buildTarget') && pre.includes('details.frameIds') &&
-    pre.includes('frameIds and allFrames are MUTUALLY EXCLUSIVE');
-  // Runtime: __acInjectCode with {frameIds:[7]} must target frameIds:[7]
-  // (no allFrames), and {allFrames:true} must keep allFrames (no frameIds).
-  const runtime = vm.runInContext(`
-    (function(){
+  const swSrc = fs.readFileSync(path.join(MV3, 'sw.js'), 'utf8');
+  const preSrc = fs.readFileSync(path.join(MV3, 'sw_prelude.js'), 'utf8');
+  // Balanced-brace extractor: strings and comments are skipped so a brace inside prose or a
+  // template cannot cut the extraction short. Compilation is verified before anything runs —
+  // half a function would otherwise read as "the routing is broken".
+  const extractFn = (src, name, label) => {
+    const key = 'function ' + name + '(';
+    const i = src.indexOf(key);
+    if (i < 0) return { err: 'no "' + key + '" in ' + label };
+    const start = src.indexOf('{', i);
+    if (start < 0) return { err: 'no body brace after ' + key + ' in ' + label };
+    let depth = 0, text = null;
+    for (let k = start; k < src.length; k++) {
+      const c = src[k], n = src[k + 1];
+      if (c === '/' && n === '/') { const e = src.indexOf('\n', k); k = e < 0 ? src.length : e; continue; }
+      if (c === '/' && n === '*') { const e = src.indexOf('*/', k + 2); k = e < 0 ? src.length : e + 1; continue; }
+      if (c === '"' || c === "'" || c === '`') {
+        const q = c; k++;
+        while (k < src.length) { if (src[k] === '\\') { k += 2; continue; } if (src[k] === q) break; k++; }
+        continue;
+      }
+      if (c === '{') depth++;
+      else if (c === '}') { depth--; if (depth === 0) { text = src.slice(i, k + 1); break; } }
+    }
+    if (!text) return { err: 'unbalanced braces from ' + key + ' in ' + label };
+    try { new vm.Script(text, { filename: label + ':' + name }); }
+    catch (e) { return { err: 'extracted ' + name + ' does not compile: ' + (e && e.message || e) }; }
+    return { text };
+  };
+  const need = [];
+  const swFns = ['__acUsWrap', '__acHandleUserApi', '__acHandleUserMainWorld']
+    .map(n => ({ name: n, r: extractFn(swSrc, n, 'sw.js') }));
+  const inj = extractFn(preSrc, '__acInjectCode', 'sw_prelude.js');
+  swFns.forEach(f => { if (!f.r.text) need.push(f.name + ': ' + f.r.err); });
+  if (!inj.text) need.push('__acInjectCode: ' + inj.err);
+  if (need.length) {
+    check('runInPageCtx frame routing: shipped functions extractable (B46 behavioural, 2026-12-29)',
+      false, need.join('; '));
+  } else {
+    const injected = [];   // every chrome.userScripts/scripting call, with its target
+    const apiReqs = [];    // every request that reached the bundle's ACtl handler (_Yh)
+    const apiSends = [];   // what __acHandleUserApi answered
+    const sandbox = {
+      console: { warn() {}, log() {}, error() {} },
+      self: {},
+      // The product's 8 s injection-timeout guard must NOT hold the harness process open, and
+      // the guard itself is not what this pin measures → record and drop.
+      setTimeout: (fn, ms) => { void fn; void ms; return 0; },
+      clearTimeout: () => {},
+      chrome: {
+        userScripts: { execute: (o) => { injected.push({ via: 'userScripts', target: o && o.target, world: o && o.world, codeLen: (o && o.js && String(o.js[0].code) || '').length }); return Promise.resolve([{ result: { ok: 1 } }]); } },
+        scripting: { executeScript: (o) => { injected.push({ via: 'scripting', target: o && o.target, world: o && o.world }); return Promise.resolve([{ result: { ok: 1 } }]); } },
+        tabs: { sendMessage: (t, m, o, cb) => { injected.push({ via: 'tabs.sendMessage', target: o }); if (cb) cb(); } },
+      },
+      __acUsFailed: false,
+      _rk: 0,
+      __acUsExecPending: new Map(),
+      // AC-MV3 (2026-12-31): __acHandleUserMainWorld now asks the page-scripting gate
+      // (__acJsApiGate, sw.js) at its very top. This pin measures FRAME ROUTING, and the
+      // option is OFF by default, so the gate answers "not refused". The gate itself —
+      // refusal, deferral, replay — is what B74 runs; stubbing it here keeps the two
+      // pins independent (a gate change must not read as broken routing).
+      __acJsApiGate: () => false,
+      // __acUsWrap's payload encoder is a sw.js helper outside this pin; the envelope is not
+      // what is asserted, only the target, so a JSON copy is enough and keeps no secrets.
+      __acEncVal: (v) => JSON.parse(JSON.stringify(v === undefined ? null : v)),
+    };
+    const vctx = vm.createContext(sandbox);
+    const prelude = 'var __acUsFailed=false; var _rk=0; var __acCapturedReq=null;' +
+      'var _Yh=function(req,tab){__acReqs.push({req:req,tabId:(tab&&tab.id)||null});return function(resp){__acSends.push(resp);};};';
+    sandbox.__acReqs = apiReqs;
+    sandbox.__acSends = apiSends;
+    const body = swFns.map(f => f.r.text).join('\n') + '\n' + inj.text + '\n' +
+      'var __acCallMainWorld=function(m,sender){__acHandleUserMainWorld(m,sender,function(){});};' +
+      'var __acCallApi=function(m,sender){__acHandleUserApi(m,sender,function(r){__acSends.push(r);});};';
+    let boot = null;
+    try { vm.runInContext(prelude + body, vctx, { filename: 'B46-extracted' }); }
+    catch (e) { boot = 'THREW while defining shipped functions: ' + (e && e.message || e); }
+    if (boot) {
+      check('runInPageCtx frame routing: shipped functions executable (B46 behavioural, 2026-12-29)',
+        false, boot);
+    } else {
       try {
-        const calls = [];
-        chrome.userScripts.execute = (o) => { calls.push(o); return Promise.resolve([{result: undefined}]); };
-        __acUsFailed = false;
-        let done1 = false, done2 = false;
-        __acInjectCode(1, "c1", { frameIds: [7] }, r => { done1 = true; });
-        __acInjectCode(1, "c2", { allFrames: true }, r => { done2 = true; });
-        setTimeout(() => {
-          const a = calls[0] && calls[0].target || {};
-          const b = calls[1] && calls[1].target || {};
-          console.log('B46 runtime: frameIds case = ' + JSON.stringify(a) + ' | allFrames case = ' + JSON.stringify(b) +
-            ' | done1=' + done1 + ' done2=' + done2);
-        }, 50);
-      } catch (e) { console.log('B46 runtime THREW: ' + (e && e.message || e)); }
-    })()
-  `, ctx);
-  const swB46 = sw.includes('injectDetails');
-  check('runInPageCtx frame routing: execMainWorld sender.frameId + __acInjectCode frameIds (2026-08-12)',
-    srcOk, 'src=' + srcOk);
-  // The runtime probe is async — verify it in the summary timer below via
-  // a flag: we record the JSON, then assert it at SUMMARY time.
-  ctx.__b46Sw = swB46;
-  ctx.__b46Src = srcOk;
+        // (1) MAIN-world request from a CHILD sender must aim userScripts at THAT frame.
+        vm.runInContext('__acCallMainWorld({__acUs:"mainWorld",code:"1+1",tabId:1,frameId:0},' +
+          '{tab:{id:1},frameId:7});', vctx);
+        // (2) and the top frame must keep the tab-default target (frameIds and allFrames are
+        // mutually exclusive; frameId 0 is falsy, which is exactly why this needs its own case).
+        vm.runInContext('__acCallMainWorld({__acUs:"mainWorld",code:"2+2",tabId:1,frameId:7},' +
+          '{tab:{id:1},frameId:0});', vctx);
+        // (3) the ACtl API channel a child's ACtl.runInPageCtx really uses.
+        vm.runInContext('__acCallApi({props:["runInPageCtx",{FUNC:"function(){return 1}"}],' +
+          'scriptId:"s1",args:[],targetTabs:null,trigInstId:"t1",tabId:1,reqId:"r1"},' +
+          '{tab:{id:1},frameId:7});', vctx);
+      } catch (e) {
+        check('runInPageCtx frame routing: the shipped handlers run (B46 behavioural, 2026-12-29)',
+          false, 'calls THREW: ' + (e && e.message || e));
+      }
+      const apiText = (swFns.find(f => f.name === '__acHandleUserApi').r.text || '');
+      setTimeout(() => {
+        const t1 = injected[0] && injected[0].target;
+        const t2 = injected[1] && injected[1].target;
+        const eq = (a, b) => { try { return JSON.stringify(a) === JSON.stringify(b); } catch (e) { return false; } };
+        check('runInPageCtx MAIN-world: a CHILD sender targets that frame (userScripts target {tabId,frameIds:[7]}) — shipped __acHandleUserMainWorld+__acInjectCode run in-process (B46, 2026-12-29)',
+          injected.length >= 2 && injected[0].via === 'userScripts' && injected[0].world === 'MAIN' &&
+            eq(t1, { tabId: 1, frameIds: [7] }),
+          'calls=' + JSON.stringify(injected));
+        check('runInPageCtx MAIN-world: the TOP-frame sender keeps the tab-default target ({tabId,allFrames:false}) — B46, 2026-12-29',
+          injected.length >= 2 && eq(t2, { tabId: 1, allFrames: false }),
+          'calls=' + JSON.stringify(injected));
+        const req = apiReqs[0] && apiReqs[0].req;
+        const keys = req ? Object.keys(req).sort().join(',') : '';
+        check('runInPageCtx ACtl API channel is FRAME-BLIND: __acHandleUserApi builds its request without any frame identity (measured live 2026-12-29: a child request lands in the top frame — LIVE-BASELINE.md §17, FEATURES-MV3.md §7-5; if this goes RED the finding changed, update both)',
+          apiReqs.length === 1 && apiReqs[0].tabId === 1 && !!req && req.type === 'userAPI' &&
+            req.props && req.props[0] === 'runInPageCtx' && req.frameId === undefined &&
+            req.frameIds === undefined && keys === 'args,props,scriptId,targetTabs,trigInstId,type' &&
+            !/sender\s*\.\s*frameId|frameId\s*:/.test(apiText),
+          'reqs=' + JSON.stringify(apiReqs) + ' requestKeys=' + keys +
+            ' handlerMentionsFrameId=' + (/frameId/.test(apiText)));
+      }, 90);
+    }
+  }
 }
 
 // B47. Site bridge (webSettgs) for the GitHub Pages mirror (2026-08-29):
@@ -3775,9 +3984,3388 @@ try {
     repushOk && logOk, 'repush=' + repushOk + ' log=' + logOk);
 }
 
+// ============================================================================
+// B65..B71 - the 2026-12-28/29 scripting-bridge hardening. Every mechanism
+// the change introduced gets (a) a static pin, in the shipped file AND in
+// sw_core_bundle.js when that file is part of the bundle, and (b) where the
+// mechanism is logic rather than a string, a BEHAVIOURAL test that extracts the
+// real function from the shipped source and runs it in a vm — a grep can prove a
+// line exists, only a run proves it decides the right way.
+// Cases (the 2026-12-28/29 case notes): runInPageCtx channel, sender.id
+// gate, execResult guards, web_accessible_resources + sandbox token, the
+// hover-element probe capability, the "Allow user scripts" latch.
+// ----------------------------------------------------------------------------
+// Shared helper: return the text of the {...} block that STARTS at `marker`
+// (marker must point at the `{`), skipping // and /* */ comments and string and
+// template literals so a brace inside text cannot break the count. null if the
+// braces never balance — a caller that gets null FAILS, it never tests nothing.
+function acBraceBlock(src, marker) {
+  const open = src.indexOf('{', marker);
+  if (open < 0) return null;
+  let depth = 0, i = open, quote = null, line = false, block = false;
+  for (; i < src.length; i++) {
+    const c = src[i], n = src[i + 1];
+    if (line) { if (c === '\n') line = false; continue; }
+    if (block) { if (c === '*' && n === '/') { block = false; i++; } continue; }
+    if (quote) {
+      if (c === '\\') { i++; continue; }
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '/' && n === '/') { line = true; i++; continue; }
+    if (c === '/' && n === '*') { block = true; i++; continue; }
+    if (c === '"' || c === "'" || c === '`') { quote = c; continue; }
+    if (c === '{') depth++;
+    else if (c === '}') { depth--; if (depth === 0) return src.slice(open + 1, i); }
+  }
+  return null;
+}
+// Remove // and /* */ comments (string/template aware) so a pin can test CODE and
+// not the prose that explains it: the V4 comment literally quotes the pre-fix
+// `p.tabId &&` spelling, which made a naive grep report a regression that was not
+// in the code.
+function acStripComments(src) {
+  let out = '', i = 0, quote = null, line = false, block = false;
+  for (; i < src.length; i++) {
+    const c = src[i], n = src[i + 1];
+    if (line) { out += c === '\n' ? c : ' '; if (c === '\n') line = false; continue; }
+    if (block) { if (c === '*' && n === '/') { block = false; i++; } out += ' '; continue; }
+    if (quote) {
+      out += c;
+      if (c === '\\') { out += src[++i] || ''; continue; }
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '/' && n === '/') { line = true; out += ' '; continue; }
+    if (c === '/' && n === '*') { block = true; out += ' '; continue; }
+    if (c === '"' || c === "'" || c === '`') quote = c;
+    out += c;
+  }
+  return out;
+}
+// Slice from a marker to the next occurrence of `endAt` (inclusive of nothing
+// after it). Used to pull out a contiguous run of top-level consts.
+function acSlice(src, fromMarker, toMarker) {
+  const a = src.indexOf(fromMarker);
+  if (a < 0) return null;
+  const b = src.indexOf(toMarker, a);
+  if (b < 0) return null;
+  return src.slice(a, b);
+}
+// Which files are inside sw_core_bundle.js? Verified empirically below, so a
+// "must also be in the bundle" pin never silently compares against nothing.
+// `.text` is the raw file, `.code` is the same bytes with comments blanked — every
+// marker assertion uses `.code`, because the bundle carries the same explanatory
+// comments as the standalone files (quoting the very strings the pins look for).
+const AC_BUNDLED = (() => {
+  try {
+    const b = fs.readFileSync(path.join(MV3, 'sw_core_bundle.js'), 'utf8');
+    return { bundled: true, text: b, code: acStripComments(b) };
+  } catch (e) { return { bundled: false, text: '', code: '' }; }
+})();
+
+// ---------- B65. V3: extension→extension messaging is authenticated (2026-12-28) ----------
+// The extension id is FIXED in manifest.json, so any installed extension can
+// chrome.runtime.sendMessage(ourId, …) without a permission; the SW and the
+// bundle's content-side listener therefore gate on the sender id. Live proof
+// (second minimal extension sending postMsg/execUserFunc/acEvtToUserScript/
+// funcCode): all four ignored, "foreign extension ignored" logged once each.
+{
+  const bad = [];
+  const sw = fs.readFileSync(path.join(MV3, 'sw.js'), 'utf8');
+  const swC = acStripComments(sw);   // gate text must be found in CODE, not in its comment
+  if (!/sender && typeof sender\.id === "string" && sender\.id !== chrome\.runtime\.id/.test(swC)) {
+    bad.push('sw.js: no sender.id !== chrome.runtime.id gate');
+  }
+  if (!swC.includes('runtime message from foreign extension ignored')) {
+    bad.push('sw.js: the gate logs nothing — a silent drop cannot be diagnosed live');
+  }
+  if (!/return false;/.test(swC.slice(swC.indexOf('runtime message from foreign extension ignored'),
+    swC.indexOf('runtime message from foreign extension ignored') + 400))) {
+    bad.push('sw.js: the gate must return false (other listeners still see the message)');
+  }
+  // file48 (bundled): the same rule, spelled with the bundle's own id variable.
+  const f48 = fs.readFileSync(path.join(MV3, 'file48.js'), 'utf8');
+  const idVar = (f48.match(/c\.id!==(_[A-Za-z0-9_$]+)/) || [])[1];
+  if (!idVar) bad.push('file48.js: no `c.id!==<id var>` gate found (read the real name, do not guess)');
+  if (idVar && !AC_BUNDLED.bundled) bad.push('sw_core_bundle.js unreadable — the file48 parity pin cannot run');
+  if (idVar && AC_BUNDLED.bundled && !AC_BUNDLED.code.includes('c.id!==' + idVar)) {
+    bad.push('sw_core_bundle.js: the file48 gate (c.id!==' + idVar + ') is MISSING from the bundle — stale bundle');
+  }
+  // file42 (content script, NOT bundled): the relay gate must compare against OUR id.
+  // Requiring "some comparison" is not enough — `d.id!==d.id` is textually identical
+  // and always false, i.e. the gate is gone while the grep still matches.
+  const f42 = fs.readFileSync(path.join(MV3, 'file42.js'), 'utf8');
+  const f42gate = (f42.match(/if\s*\(\s*d\s*&&\s*"string"==typeof d\.id\s*&&\s*d\.id!==([A-Za-z0-9_.$]+)\s*\)\s*return false/) || [])[1];
+  if (!f42gate) bad.push('file42.js: no d.id!==<runtime.id> gate on the relay (read the real name from the source)');
+  else if (!/runtime\.id$/.test(f42gate)) {
+    bad.push('file42.js: the relay gate compares the sender id against ' + f42gate + ', not the extension id (runtime.id)');
+  }
+  check('V3 sender.id gate: sw.js + file48.js (+bundle) + file42.js (2026-12-28)',
+    bad.length === 0, bad.length ? bad.join('; ')
+      : 'sw gate + file48 c.id!==' + idVar + ' in bundle + file42 d.id!==' + f42gate);
+}
+
+// ---------- B66. V4: the execResult relay cannot be answered by another frame (2026-12-28) ----------
+// Static half: presence must be Number.isInteger, not truthiness — `p.tabId &&`
+// skipped the check when the id was 0/undefined. Behavioural half: extract the
+// REAL branch from sw.js and drive it with forged senders (wrong tab, wrong
+// frame, frameId missing, and the honest sender) and assert drop/accept.
+{
+  const sw = fs.readFileSync(path.join(MV3, 'sw.js'), 'utf8');
+  const marker = sw.indexOf('if (m.__acUs === "execResult")');
+  const bad = [];
+  if (marker < 0) { bad.push('sw.js: the __acUs==="execResult" branch is gone'); }
+  else {
+    if (!sw.includes('Number.isInteger(p.tabId)') || !sw.includes('Number.isInteger(p.frameId)')) {
+      bad.push('the tab/frame presence test is not Number.isInteger');
+    }
+    // The pre-fix spelling was `if (p.tabId && sTab !== p.tabId)` — truthiness, which
+    // skips the check when the value is 0/undefined. Checked on COMMENT-FREE code:
+    // the comment above the guard QUOTES that old spelling, so grepping the raw text
+    // reports a regression that is not in the code.
+    if (/\bp\.tabId &&/.test(acStripComments(sw).slice(
+      acStripComments(sw).indexOf('if (m.__acUs === "execResult")'),
+      acStripComments(sw).indexOf('if (m.__acUs === "execResult")') + 2600))) {
+      bad.push('truthiness `p.tabId &&` is back');
+    }
+    const body = acBraceBlock(sw, marker);
+    if (!body) bad.push('could not extract the execResult branch to run it');
+    else {
+      // Run the shipped code. A pending entry always carries integers (the SW
+      // registered it); the sender is whatever the caller hands us.
+      const sent = [], dropped = [];
+      const consoleStub = { warn: s => dropped.push(String(s)), log: () => {}, error: () => {} };
+      const chromeStub = { tabs: { sendMessage: (tid, msg, opts, cb) => { sent.push({ tid, msg, opts }); if (cb) cb(); } }, runtime: {} };
+      let runErr = null;
+      try {
+        // The branch ends with an unconditional `return;`, so the verdict is read from
+        // SIDE EFFECTS (pending entry deleted / relay call made), never from a value
+        // appended after that return — an appended `return {...}` is dead code and the
+        // first version of this test "measured" undefined for every case.
+        const handler = new Function('__acUsExecPending', 'console', 'chrome', 'clearTimeout', 'm', 'sender', body);
+        const mkPending = () => {
+          const p = new Map();
+          p.set('id-1', { tabId: 11, frameId: 3, timer: 0, resolve: () => {} });
+          return p;
+        };
+        const cases = [
+          ['honest sender', { tab: { id: 11 }, frameId: 3 }, 'accept'],
+          ['forged tab id', { tab: { id: 99 }, frameId: 3 }, 'drop'],
+          ['forged frame id', { tab: { id: 11 }, frameId: 9 }, 'drop'],
+          ['frameId missing', { tab: { id: 11 } }, 'drop'],
+          ['tab missing', { frameId: 3 }, 'drop'],
+          ['sender undefined', undefined, 'drop'],
+        ];
+        for (const [name, sender, want] of cases) {
+          const pending = mkPending(); sent.length = 0; dropped.length = 0;
+          handler(pending, consoleStub, chromeStub, () => {}, { __acUs: 'execResult', id: 'id-1', body: {} }, sender);
+          const relayed = sent.length === 1 && sent[0].tid === 11 && !!sent[0].opts && sent[0].opts.frameId === 3;
+          const accepted = relayed && !pending.has('id-1');
+          const got = accepted ? 'accept' : 'drop';
+          if (got !== want) bad.push(name + ': expected ' + want + ', got ' + got +
+            ' (pendingLeft=' + pending.has('id-1') + ' sent=' + sent.length + ' drops=' + dropped.length + ')');
+          if (want === 'drop' && dropped.length === 0) bad.push(name + ': dropped silently — no log line');
+          if (want === 'accept' && dropped.length) bad.push(name + ': the honest sender was logged as a drop');
+        }
+      } catch (e) { runErr = e; bad.push('running the branch threw: ' + (e && e.message)); }
+    }
+  }
+  check('V4 execResult tab/frame guards: static + forged-sender behaviour (2026-12-28)',
+    bad.length === 0, bad.length ? bad.join('; ') : 'honest accepted, forged tab/frame/missing dropped and logged');
+}
+
+// ---------- B67. V5: the sandbox is closed by the manifest, not by the token (2026-12-28) ----------
+// *.html is OUT of web_accessible_resources (that is the control); acTok is
+// spam suppression on top, and each embedding side mints its OWN per-document
+// token. A page that embeds its own file23.html chooses both sides of the token
+// comparison, so the token must never be described — or pinned — as the boundary.
+{
+  const bad = [];
+  const man = JSON.parse(fs.readFileSync(path.join(MV3, 'manifest.json'), 'utf8'));
+  const war = man.web_accessible_resources || [];
+  const res = war.flatMap ? war.flatMap(e => e.resources || []) : [].concat.apply([], war.map(e => e.resources || []));
+  const want = ['AutoCtrl/*', 'res/*'];
+  if (res.length !== want.length || !want.every(w => res.includes(w))) {
+    bad.push('web_accessible_resources is ' + JSON.stringify(res) + ', expected exactly ' + JSON.stringify(want));
+  }
+  if (res.some(r => /\.html$/.test(r) || r === '*.html')) bad.push('a *.html entry is back in WAR — the page can iframe the sandbox again');
+  if (!war.every(e => Array.isArray(e.matches) && e.matches.length)) bad.push('WAR entry without matches[] — it would be world-readable');
+  // file42: the sandbox branch filters on the token, and the token comes from the URL.
+  const f42 = fs.readFileSync(path.join(MV3, 'file42.js'), 'utf8');
+  if (!/__acSbTok\s*=\s*\(new URLSearchParams\(location\.search\)\)\.get\("acTok"\)/.test(f42.replace(/\s+/g, ' '))) {
+    bad.push('file42.js: the sandbox token is not read from the ?acTok= query');
+  }
+  if (!/a\.data\.acTok===__acSbTok/.test(f42)) bad.push('file42.js: the sandbox listener does not require the token');
+  // Behavioural half: run the REAL listener body with fake posts. The grep above is
+  // satisfied by `a.data.acTok===__acSbTok||1`, which still "requires the token" as
+  // text and accepts everything at runtime — only driving it catches that.
+  const sbCond = f42.indexOf('a.data.acTok===__acSbTok');
+  const sbReg = sbCond < 0 ? -1 : f42.lastIndexOf('window.addEventListener("message",a=>{', sbCond);
+  if (sbReg < 0) bad.push('file42.js: the sandbox message listener was not found next to the token check');
+  else {
+    const sbBody = acBraceBlock(f42, sbReg + 'window.addEventListener("message",a=>'.length);
+    if (!sbBody) bad.push('file42.js: the sandbox listener body could not be extracted');
+    else {
+      try {
+        const runSb = new Function('a', 'u', 'parent', '__acSbTok', sbBody);
+        const TOK = 'tok-7';
+        const cases = [
+          ['honest post (token matches)', { data: { acTok: TOK, pingId: 7 } }, 1],
+          ['foreign post (other token)', { data: { acTok: 'other', pingId: 7 } }, 0],
+          ['post without the token field', { data: { pingId: 7 } }, 0],
+          ['token is undefined while a token is minted', { data: { acTok: undefined, pingId: 7 } }, 0],
+          ['no data at all', {}, 0],
+          ['data is not an object', { data: 'funcCode=…' }, 0],
+        ];
+        for (const [name, a, want] of cases) {
+          const calls = [];
+          const parentStub = { postMessage: p => calls.push(p) };
+          runSb(a, d => calls.push({ relayed: d }), parentStub, TOK);
+          const n = calls.filter(c => c && c.relayed !== undefined).length;
+          if (n !== want) bad.push(name + ': expected ' + want + ' u() call(s), got ' + n);
+        }
+      } catch (e) { bad.push('running the sandbox listener threw: ' + (e && e.message)); }
+    }
+  }
+  // offscreen + file48 are the two embedders; each must mint its OWN token and stamp it.
+  const off = fs.readFileSync(path.join(MV3, 'offscreen.js'), 'utf8');
+  // Tested on COMMENT-FREE source: the header comment of offscreen.js explains the
+  // token and contains "(?acTok=…)", so a raw grep is satisfied by prose — that is how
+  // the first version of this pin stayed green after the iframe URL lost its token.
+  const offC = acStripComments(off);
+  if (!/__acSbTok\s*=\s*['"]t['"]/.test(offC.replace(/\s+/g, ' '))) bad.push('offscreen.js: no per-document __acSbTok mint');
+  if (!/bgIframe\.src\s*=\s*chrome\.runtime\.getURL\(\s*['"]file23\.html['"]\s*\)\s*\+\s*['"]\?acTok=['"]\s*\+\s*encodeURIComponent\(\s*__acSbTok\s*\)/.test(offC)) {
+    bad.push('offscreen.js: the sandbox iframe URL does not carry the token (expected file23.html + "?acTok=" + encodeURIComponent(__acSbTok))');
+  }
+  if (!/\{\s*acTok:\s*__acSbTok\s*\}|\bacTok:\s*__acSbTok\b/.test(offC)) bad.push('offscreen.js: relayed messages are not stamped');
+  const f48 = fs.readFileSync(path.join(MV3, 'file48.js'), 'utf8');
+  if (!/const __acSbTok=/.test(f48)) bad.push('file48.js: no per-document __acSbTok mint');
+  if (!/a\.acTok=__acSbTok/.test(f48)) bad.push('file48.js: forwarded posts are not stamped with the token');
+  // Bundle parity for the two bundled files (file42/offscreen are NOT bundled).
+  if (AC_BUNDLED.bundled) {
+    if (!AC_BUNDLED.code.includes('const __acSbTok=')) bad.push('sw_core_bundle.js: file48 __acSbTok mint missing');
+    if (!AC_BUNDLED.code.includes('a.acTok=__acSbTok')) bad.push('sw_core_bundle.js: file48 token stamp missing');
+  } else bad.push('sw_core_bundle.js unreadable');
+  check('V5 WAR narrowed to AutoCtrl/*+res/* with no *.html, per-document sandbox token in file42/offscreen/file48 (+bundle) (2026-12-28)',
+    bad.length === 0, bad.length ? bad.join('; ') : 'WAR=' + JSON.stringify(res) + ', token minted+stamped on both embedders');
+}
+
+// ---------- B68. V6: the hover probe is answered over chrome.runtime and slotted by an SW-minted capability ----------
+// REWRITTEN 2026-12-31, behavioural (the B46/B69 pattern). The old B68 was eight greps on the
+// 2026-12-28 mitigation (`noTok`, the token on the up-relay, the tokenless down-relay) that
+// b3c09ec plus the depth-trust fix deleted, so it was RED AT HEAD — red because the build is fine
+// and the protocol it described is gone (the same failure mode as B69). A grep also cannot express
+// what the closure actually is: the page's only channel into a child frame is the parent's
+// contentWindow.postMessage, so the request half has to be MODELLED, not pattern-matched.
+// WHAT RUNS: the SHIPPED bytes. mv3-build/file43.js is loaded verbatim once PER FRAME (each frame
+// is its own vm context = its own ISOLATED world, which is precisely what makes __acProbeTok and
+// the __acUsedCaps store invisible to the page), and the aggregation block plus the real `_3e` are
+// sliced out of mv3-build/file70.js and run in a third context. Real listeners, real message flow,
+// real timers on a controllable clock. Stand-ins are only chrome.* and the bundle globals file70
+// expects: _Yk (runtime.onMessage / tabs.sendMessage), _Tj (our id), _Lk/_Vy (native 330 →
+// {mouse, win}), _aj/_cd (the profile lookup), _wj (the file43 injection), _Jw, _Aw, and
+// setTimeout/clearTimeout (the clock the settle window and the absolute cap run on). `_we`/`_us`
+// are NOT stubbed: `_3e`'s generator is driven by runGen, which invokes every yielded value as the
+// callback-style function the shipped `_us` would, so a mis-modelled yield makes the probe never
+// resolve and the case goes RED instead of passing silently.
+// THE HARNESS NEVER ASSUMES WHAT IT MUST PROVE (the three things an earlier driver faked):
+//  · index 0 is asserted from the RESOLVED array, and the page-precedence cases race a real
+//    postMessage against the extension's own relay (relays can be held and flushed), so "the page
+//    wins the slot when it posts first / loses when it posts last" is measured, not queued by us;
+//  · __acProbeListenerOk is only ever READ (through vm, never through a harness field) and the
+//    false direction is produced by making the mock's addListener THROW, so the value comes from
+//    the shipped try/catch, not from a mock default the harness wrote;
+//  · `source` is a real window identity: a self-post (source === the frame's own window) is a
+//    separate case from a parent post, and `a.source != parent` is what rejects it.
+// THE DOM MODEL IS REAL ENOUGH TO MATTER: elementsFromPoint returns the frame's hit list, only the
+// topmost hit is turned into an entry by the shipped walk (plus its ancestors, which is why the
+// chain contains both IFRAME and A entries), contains() follows real ancestry (a stub that returns
+// true reorders g and fakes the index-0 result), and the relay point is computed by the shipped
+// arithmetic from getBoundingClientRect + computed border/padding.
+// THE CASES (the names are what Test/ac_pin_mutation_test.js targets): deep-chain (deepest-first
+// index 0 is what file95 _Ut/_ji matches; the 330-derived point; the frame-0 start; the token
+// broadcast before the probe; the allFrames injection; the parent-transformed relay point; no throw
+// anywhere; the per-tab map cleaned up) · race-page-wins / race-late (documented page influence and
+// first-answer-wins, both on the real postMessage channel) · no-capability (an answer-shaped flood
+// is inert) · self-post (a frame never accepts its own post) · capability (a consumed capability
+// answers once, the documented drop reason) · probeSeq (the page cannot name a depth) · last (the
+// chain-end flag is the consuming frame's DOM decision; no IFRAME hit → no deeper capability) ·
+// contiguity (the early close needs 0..maxSeq filled) · gate (sender.id, sender.tab.id, top from
+// frame 0 only, depth 0 once, probe-id, unknown capability, other message shapes keep the channel) ·
+// payload (32/3/2048 validated before merging, a bad payload contributes nothing) · unable (a
+// malformed point never throws and spends the capability; a missing point never starts anything) ·
+// per-tab (two probes never resolve each other) · timers (silence resolves [] at the cap, a gap at
+// the settle window) · lastError (drops are answered too, so no frame logs Unchecked
+// runtime.lastError) · listenerOk (a refused registration is observable, never a silent []).
+// ONE source-level assertion is kept deliberately: the merge must stay a DESCENDING sort by seq —
+// index 0 is what _Ut/_ji(e,0,1)/_ji(e,0,2) matches in file95, and an insertion-order merge changes
+// the matched element without crashing anything, so behaviour alone could miss it.
+{
+  const bad = [];
+  const f43 = fs.readFileSync(path.join(MV3, 'file43.js'), 'utf8');
+  const f70 = fs.readFileSync(path.join(MV3, 'file70.js'), 'utf8');
+  const EXT = 'lkaihdpfpifdlgoapbfocpmekbokmcfd';   // only the identity matters (the sender.id gate)
+  const js = v => { try { return JSON.stringify(v); } catch (e) { return String(v); } };
+
+  if (!/\.\s*slice\s*\(\s*\)\s*\.sort\(\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)\s*=>\s*\2\s*\.seq\s*-\s*\1\s*\.seq\s*\)/.test(f70)) {
+    bad.push('file70.js: __acProbeList no longer merges by a DESCENDING sort on seq — index 0 is what file95 _Ut/_ji matches');
+  }
+  const AGG0 = f70.indexOf('const __acProbeSettleMs');
+  const AGG1 = f70.indexOf('let _3e=_we(');
+  let aggSrc = null, genSrc = null;
+  if (AGG0 < 0 || AGG1 <= AGG0) bad.push('file70.js: the probe aggregation block could not be located — the design changed again, rewrite this pin');
+  else aggSrc = f70.slice(AGG0, AGG1);
+  {
+    const head = f70.indexOf('function*(a,b=!1){', AGG0 < 0 ? 0 : AGG0);
+    if (head < 0) bad.push('file70.js: the _3e generator could not be located — rewrite this pin');
+    else {
+      const body = acBraceBlock(f70, head + 'function*(a,b=!1)'.length);
+      if (body === null) bad.push('file70.js: the _3e body never closes — extraction aborted');
+      else genSrc = 'function*(a,b=!1){' + body + '}';
+    }
+  }
+  if (AC_BUNDLED.bundled) {
+    if (aggSrc && !AC_BUNDLED.code.includes(acStripComments(aggSrc))) bad.push('sw_core_bundle.js: the file70 probe aggregation is NOT the shipped bytes — stale bundle, rebuild per Docs/BUNDLE-BUILD.md');
+    if (genSrc && !AC_BUNDLED.code.includes(acStripComments(genSrc))) bad.push('sw_core_bundle.js: the file70 _3e is NOT the shipped bytes — stale bundle');
+  } else bad.push('sw_core_bundle.js unreadable');
+  const BOUNDS = (() => {
+    const num = n => { const mm = new RegExp(n + '\\s*=\\s*(\\d+)').exec(aggSrc || ''); return mm ? +mm[1] : null; };
+    const c = { settleMs: num('__acProbeSettleMs'), maxMs: num('__acProbeMaxMs'), maxHops: num('__acProbeMaxHops'), maxEntries: num('__acProbeMaxEntries'), maxStr: num('__acProbeMaxStr'), maxUnable: num('__acProbeMaxUnable') };
+    const mm43 = /const __acMaxRelayPosts\s*=\s*(\d+)/.exec(f43);
+    c.maxRelayPosts = mm43 ? +mm43[1] : null;
+    if (c.settleMs !== 250 || c.maxMs !== 1500 || c.maxHops !== 16 || c.maxEntries !== 32 || c.maxStr !== 2048 || c.maxUnable !== 2 || c.maxRelayPosts !== 4) {
+      bad.push('file70.js/file43.js: the probe bounds moved off 250/1500/16/32/2048/2/4: ' + js(c) + ' — the cases below and Docs/GOTCHAS.md must both move in the same change');
+    }
+    return c;
+  })();
+
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    check('V6 hover probe: answers over chrome.runtime, slotted by an SW-minted capability, deepest-first merge, page influence only where documented (2026-12-31)',
+      bad.length === 0, bad.length ? bad.join('; ') : 'shipped file43 loaded per isolated world + shipped file70 aggregation/_3e run in-process (20 cases)');
+  };
+  if (!(aggSrc && genSrc)) { finish(); } else {
+    const quiet = { log() {}, warn() {}, error() {}, info() {}, debug() {} };
+    const runGen = gen => new Promise((resolve, reject) => {
+      const fail = x => { let t; try { t = gen.throw(x); } catch (e) { return reject(e); } if (t.done) return resolve(t.value); return fail(x); };
+      const step = v => {
+        let s;
+        try { s = gen.next(v); } catch (e) { return reject(e); }
+        if (s.done) return resolve(s.value);
+        const y = s.value;
+        if (typeof y !== 'function') return Promise.resolve(y).then(step, reject);
+        let used = false;
+        try {
+          y(x => { if (!used) { used = true; Promise.resolve().then(() => step(x)); } },
+            x => { if (!used) { used = true; Promise.resolve().then(() => fail(x)); } });
+        } catch (e) { if (!used) { used = true; reject(e); } }
+      };
+      step(undefined);
+    });
+    const tick = () => new Promise(res => setImmediate(res));
+
+    // ---------------------------------------------------------------- the model
+    function makeModel(cfg) {
+      cfg = cfg || {};
+      const tabId = cfg.tabId == null ? 7 : cfg.tabId;
+      const timers = [];
+      let now = 0, tseq = 0;
+      const clock = {
+        setTimeout: (fn, ms) => { const t = { fn, due: now + (+ms || 0), id: ++tseq, cleared: false }; timers.push(t); return t.id; },
+        clearTimeout: id => { const t = timers.find(x => x.id === id); if (t) t.cleared = true; },
+        advance: ms => {
+          const target = now + ms;
+          for (;;) {
+            const due = timers.filter(t => !t.cleared && t.due <= target).sort((a, b) => a.due - b.due || a.id - b.id)[0];
+            if (!due) break;
+            now = due.due; due.cleared = true;
+            try { due.fn(); } catch (e) { log.swThrew.push('timer threw ' + String((e && e.message) || e)); }
+          }
+          now = target;
+        },
+        pending: () => timers.filter(t => !t.cleared).map(t => t.due - now),
+      };
+      const log = { swThrew: [], consoleLines: [], tabs: [], inject: [], native: [] };
+      const swListeners = [];
+      const frames = [], byId = {};
+
+      // real ancestry + real contains(): a contains() that always returns true makes the shipped
+      // l() insert the IFRAME entry BELOW the A entry, i.e. it fabricates index 0
+      const mkEl = spec => {
+        // the element plus its ancestor chain (spec.parents[0] is the immediate parent); ancestors
+        // are built TOP-DOWN so every element's ancestor list is complete before contains() can be
+        // asked. A contains() that always returns true makes the shipped l() reorder g, i.e. it
+        // fabricates index 0, so this part of the model is load-bearing.
+        const specs = [];
+        let s = spec;
+        while (s) { specs.push(s); s = (s.parents && s.parents.length) ? s.parents[0] : null; }
+        const els = new Array(specs.length).fill(null);
+        for (let i = specs.length - 1; i >= 0; i--) {
+          const spec2 = specs[i], anc = els.slice(i + 1);
+          const e = {
+            tagName: spec2.tag, currentSrc: '', src: spec2.src || '', href: spec2.href || '',
+            naturalWidth: spec2.nw || 0, naturalHeight: spec2.nh || 0, parentElement: null, shadowRoot: null,
+            __anc: anc.slice(),
+          };
+          e.contains = o => !!o && (o === e || (Array.isArray(o.__anc) && o.__anc.indexOf(e) >= 0));
+          const l = spec2.rect ? spec2.rect[0] : 0, t = spec2.rect ? spec2.rect[1] : 0;
+          e.getBoundingClientRect = () => ({ left: l, top: t, width: 100, height: 20, right: l + 100, bottom: t + 20 });
+          e.getElementsByTagName = () => [];
+          if (i + 1 < els.length) e.parentElement = els[i + 1];
+          els[i] = e;
+        }
+        return els[0];
+      };
+      const deliverMain = (f, data, source) => {
+        f.mainCount++;
+        f.lastDeliver = {
+          listeners: f.main.length, sourceIsParent: source === f.ctx.parent, sourceIsSelf: source === f.win,
+          keys: Object.keys(data || {}), capType: typeof (data && data.acCap), vpType: typeof (data && data.viewportPoint),
+        };
+        f.main.forEach(fn => { try { fn({ data, source }); } catch (e) { f.errors.push('message listener threw ' + String((e && e.message) || e)); } });
+      };
+      const deliverRuntime = (f, msg) => {
+        f.rt.forEach(fn => { try { fn(msg, undefined, r => { f.rtResp.push(r); }); } catch (e) { f.errors.push('runtime listener threw ' + String((e && e.message) || e)); } });
+      };
+      const deliverSW = (msg, sender, onReply) => {
+        let answered = false, reply = null;
+        swListeners.forEach(fn => {
+          try { fn(msg, sender, r => { answered = true; reply = r; log.replies.push({ msg, reply: r }); if (onReply) onReply(r); }); }
+          catch (e) { log.swThrew.push('probe listener threw ' + String((e && e.message) || e)); }
+        });
+        return { answered, reply };
+      };
+      log.replies = [];
+      (cfg.frames || []).forEach(spec => {
+        const main = [], rt = [], sends = [], errors = [], rtResp = [];
+        const win = { devicePixelRatio: cfg.dpr || 1, addEventListener: (t2, fn) => { if (t2 === 'message') main.push(fn); } };
+        const rec = { point: null, count: 0 };
+        const hits = spec.hits.map(h => mkEl(h, []));
+        const doc = { elementsFromPoint: (...p) => { if (spec.throwAt || cfg.throwAt === spec.id) throw new Error('detached document'); rec.point = p; rec.count++; return hits.slice(); } };
+        const g = {
+          window: win, document: doc, location: { href: spec.url }, console: quiet,
+          getComputedStyle: () => ({ borderLeftWidth: '0px', borderTopWidth: '0px', paddingLeft: '0px', paddingTop: '0px', backgroundImage: 'none' }),
+          HTMLCollection: function () {},
+          chrome: {
+            runtime: {
+              onMessage: { addListener: fn => rt.push(fn) },
+              sendMessage: (msg, cb) => { if (msg && msg.acProbeAns) sends.push(msg); else log.tabs.push({ tabId, msg, opts: null, from: 'frame' }); return deliverSW(msg, { id: EXT, tab: { id: tabId }, frameId: spec.id }, cb); },
+            },
+          },
+          top: null, parent: null,
+        };
+        const f = { id: spec.id, url: spec.url, win, main, rt, sends, errors, rtResp, rec, hits, spec, mainCount: 0, held: [] };
+        f.ctx = vm.createContext(g);
+        vm.runInContext(f43, f.ctx);                 // the SHIPPED bytes, one isolated world per frame
+        frames.push(f); byId[spec.id] = f;
+      });
+      const heldIds = cfg.holdInto == null ? [] : (Array.isArray(cfg.holdInto) ? cfg.holdInto : [cfg.holdInto]);
+      // window identities: a browser is what makes `a.source != parent` and `window == top` decidable
+      frames.forEach((f, i) => { f.ctx.top = frames[0].win; f.ctx.parent = (i === 0 ? f.win : frames[i - 1].win); });
+      // each frame's FIRST IFRAME element is the edge to the next frame; a frame with no partner
+      // never receives its relay, which is how the STALLED model keeps a probe pending on purpose
+      frames.forEach((f, i) => {
+        if (i === 0) return;
+        const parent = frames[i - 1];
+        const host = parent.hits.find(e => e.tagName === 'IFRAME');
+        if (host) {
+          host.contentWindow = {
+            postMessage: data => {
+              f.relayPosts.push(data);
+              if (heldIds.indexOf(f.id) >= 0) f.held.push(data); else deliverMain(f, data, parent.win);
+            },
+          };
+          host.__frame = f;
+        }
+      });
+      frames.forEach(f => { f.relayPosts = []; });
+      const _Lk = (type, content, cb) => {
+        log.native.push({ type, content });
+        if (type === 330) return cb(cfg.mouseWin || { mouse: { x: 620, y: 520 }, win: { x: 100, y: 100, w: 1800, h: 1000 } });
+        cb(undefined);
+      };
+      const profileKey = 'prof';
+      const swCtx = vm.createContext({
+        console: { log() {}, error: m => log.consoleLines.push('error:' + String(m)), info() {}, warn: msg => log.consoleLines.push('warn:' + String(msg)) },
+        setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
+        _Yk: {
+          runtime: {
+            id: EXT, lastError: null,
+            onMessage: { addListener: fn => { log.registrations++; swListeners.push(fn); } },
+          },
+          tabs: {
+            sendMessage: (t2, msg, opts, cb) => {
+              log.tabs.push({ tabId: t2, msg, opts });
+              const targets = (opts && typeof opts.frameId === 'number') ? frames.filter(f => f.id === opts.frameId) : frames.slice();
+              targets.forEach(f => deliverRuntime(f, msg));
+              if (cb) cb(undefined);
+            },
+          },
+        },
+        _Tj: EXT,
+        _Vy: (a, b, c) => gg => _Lk(a, b, gg, c), _Lk,
+        _Ua: 330, _hs: 16, _Ae: 0, _Qi: 8,
+        _cd: { [profileKey]: { type: 'normal', activeTab: { id: tabId } } },
+        _aj: () => cb => cb(profileKey),
+        _wj: (t2, o) => cb => { log.inject.push(o); cb([]); },
+        _Jw: a => Array.isArray(a),
+        _Aw: () => {},
+      });
+      log.registrations = 0;
+      vm.runInContext(aggSrc + '\n;globalThis.__ac3eGen = ' + genSrc + ';\n', swCtx);
+      const rd = expr => vm.runInContext(expr, swCtx);
+      return {
+        clock, log, swCtx, frames, byId, tabId,
+        probe3e: smart => runGen(swCtx.__ac3eGen(smart === undefined ? false : smart, false)),
+        begin: (t2, id, fin) => rd('__acProbeBegin')(t2, id, fin),
+        probes: () => rd('__acProbes'),
+        probeFor: t2 => rd('__acProbes')['' + t2],
+        listenerOk: () => rd('__acProbeListenerOk'),
+        post: (msg, sender) => deliverSW(msg, Object.assign({ id: EXT, tab: { id: tabId }, frameId: 0 }, sender || {}), null),
+        // the page channel: a post into a frame's MAIN world. `from` is a REAL window identity, so
+        // a self-post (source === that frame's own window) is rejected by the shipped `a.source != parent`.
+        pagePost: (frameId, data, fromId) => {
+          const f = byId[frameId];
+          const from = fromId === 'self' ? f.win : (byId[fromId === undefined ? frameId - 1 : fromId] || f).win;
+          deliverMain(f, data, from);
+        },
+        relayPostsSeen: frameId => (byId[frameId] ? byId[frameId].relayPosts.slice() : []),
+        heldRelays: frameId => (byId[frameId] ? byId[frameId].held.slice() : []),
+        flushRelays: frameId => {
+          const f = byId[frameId];
+          if (!f) return 0;
+          const n = f.held.length, parent = frames[frames.indexOf(f) - 1];
+          f.held.splice(0).forEach(d => deliverMain(f, d, parent ? parent.win : null));
+          return n;
+        },
+        measuredAt: frameId => (byId[frameId] ? byId[frameId].rec.point : null),
+        measuredCount: frameId => (byId[frameId] ? byId[frameId].rec.count : 0),
+        answersSent: frameId => (byId[frameId] ? byId[frameId].sends.filter(x => x && x.acProbeAns === 1) : []),
+        pagePostsInto: frameId => (byId[frameId] ? byId[frameId].mainCount : 0),
+        frameErrors: frameId => (byId[frameId] ? byId[frameId].errors : []),
+        debugInfo: frameId => {
+          const f = byId[frameId];
+          if (!f) return null;
+          return {
+            listeners: f.main.length, rt: f.rt.length, sends: f.sends.length, posts: f.mainCount,
+            relayPosts: f.relayPosts.length, held: f.held.length, errs: f.errors.slice(),
+            isTop: vm.runInContext('window===top', f.ctx),
+            tokenType: vm.runInContext('typeof window.__acProbeTok', f.ctx),
+            usedCaps: vm.runInContext('window.__acUsedCaps?Object.keys(window.__acUsedCaps).length:null', f.ctx),
+            lastDeliver: f.lastDeliver || null,
+            parentIsSandbox: f.ctx.parent === (frames[frames.indexOf(f) - 1] || {}).win,
+          };
+        },
+        lastReplyFor: pred => { const r = log.replies.filter(x => pred(x.msg)).pop(); return r ? r.reply : null; },
+      };
+    }
+    // the DOM of the three frames. The topmost hit of every frame is what the shipped walk turns
+    // into an entry (plus its ancestors), and a relay only exists when that topmost hit is an IFRAME.
+    const TOP_A = { tag: 'A', href: 'http://127.0.0.1:18791/__TOP_ALPHA__.png' };
+    const TOP_IFRAME = { tag: 'IFRAME', src: 'http://127.0.0.1:18791/child.html', rect: [10, 20], parents: [TOP_A] };
+    const CHILD_A = { tag: 'A', href: 'http://127.0.0.1:18791/__CHILD_BETA__.png' };
+    const CHILD_IFRAME = { tag: 'IFRAME', src: 'http://127.0.0.1:18791/grand.html', rect: [3, 4], parents: [CHILD_A] };
+    const GRAND_A = { tag: 'A', href: 'http://127.0.0.1:18791/__GRAND_GAMMA__.png' };
+    const URLS = {
+      topPage: 'http://127.0.0.1:18791/top.html', childPage: 'http://127.0.0.1:18791/child.html', grandPage: 'http://127.0.0.1:18791/grand.html',
+    };
+    const ENTRY = {
+      topA: ['A', 'http://127.0.0.1:18791/__TOP_ALPHA__.png', URLS.topPage],
+      topIframe: ['IFRAME', 'http://127.0.0.1:18791/child.html', URLS.topPage],
+      childA: ['A', 'http://127.0.0.1:18791/__CHILD_BETA__.png', URLS.childPage],
+      childIframe: ['IFRAME', 'http://127.0.0.1:18791/grand.html', URLS.childPage],
+      grandA: ['A', 'http://127.0.0.1:18791/__GRAND_GAMMA__.png', URLS.grandPage],
+    };
+    const MOUSE_WIN = { mouse: { x: 620, y: 520 }, win: { x: 100, y: 100, w: 1800, h: 1000 } };
+    const fullCfg = extra => Object.assign({ tabId: 7, dpr: 1, mouseWin: MOUSE_WIN, frames: [
+      { id: 0, url: URLS.topPage, hits: [TOP_IFRAME] },
+      { id: 1, url: URLS.childPage, hits: [CHILD_IFRAME] },
+      { id: 2, url: URLS.grandPage, hits: [GRAND_A] },
+    ] }, extra || {});
+    // STALLED: the child hits an IFRAME whose frame does not exist in the model, so the probe stays
+    // pending with one minted, unused deeper capability — the state the slotting cases must be in.
+    const stalledCfg = extra => Object.assign({ tabId: 7, dpr: 1, mouseWin: MOUSE_WIN, frames: [
+      { id: 0, url: URLS.topPage, hits: [TOP_IFRAME] },
+      { id: 1, url: URLS.childPage, hits: [CHILD_IFRAME] },
+    ] }, extra || {});
+    const HUNG = { __hung: true };
+    const awaitProbe = (p, what) => Promise.race([p, new Promise(res => setTimeout(() => res(HUNG), 60))]).then(v => {
+      if (v === HUNG) { bad.push('CASE ' + what + ': the probe never resolved (the model stalled without its own timeout)'); return null; }
+      return v;
+    });
+    const chainOf = l => (Array.isArray(l) ? l.map(e => js(e)) : null);
+    // 1500 ms, not the original 400 (2026-12-31): this watchdog must stay a LAST resort
+    // (the per-case awaitProbe above carries the real 60 ms stall signal). It was measured
+    // to fire spuriously when the harness's late synchronous pins grew: the whole chain
+    // runs only after the synchronous load drains the event loop, and a watchdog armed
+    // mid-load with a 400 ms deadline then fires before the chain's own timers get a
+    // slice — a stall must be reported by a case timeout, a busy machine is not one.
+    setTimeout(() => { if (!finished) { bad.push('the nested-frame probe model never reached the end of its cases (a case stalled without its own timeout)'); finish(); } }, 1500);
+
+    Promise.resolve().then(async () => {
+      // ================= CASE deep-chain =====================================================
+      let m = makeModel(fullCfg());
+      let got = await awaitProbe(m.probe3e(false), 'deep-chain');
+      if (got === null) return finish();
+      const want = [ENTRY.grandA, ENTRY.childIframe, ENTRY.childA, ENTRY.topIframe, ENTRY.topA];
+      const flat = chainOf(got);
+      if (!flat) bad.push('CASE deep-chain: _3e resolved ' + js(got) + ', expected an array');
+      else {
+        if (flat.join('|') !== want.map(w => js(w)).join('|')) {
+          bad.push('CASE deep-chain: the chain is not the documented deepest-first merge — got [' + flat.join(' | ') + '], expected [' + want.map(w => js(w)).join(' | ') + '] (index 0 is what file95 _Ut/_ji(e,0,1) matches)');
+        }
+        if (flat[0] !== js(ENTRY.grandA)) bad.push('CASE deep-chain: index 0 is ' + flat[0] + ', expected the DEEPEST frame ' + js(ENTRY.grandA));
+      }
+      if (m.listenerOk() !== true) bad.push('CASE deep-chain: __acProbeListenerOk is ' + js(m.listenerOk()) + ' after ' + m.log.registrations + ' registration attempt(s); the shipped block must report true');
+      if (m.log.registrations !== 1) bad.push('CASE deep-chain: the probe listener registered ' + m.log.registrations + ' times, expected exactly 1');
+      if (!m.log.native.some(n => n.type === 330)) bad.push('CASE deep-chain: the probe never asked native 330 for mouse+win');
+      const start = m.log.tabs.find(t => t.msg && t.msg.acProbeStart);
+      const bcast = m.log.tabs.find(t => t.msg && 'acProbeTok' in t.msg);
+      if (!start) bad.push('CASE deep-chain: no {acProbeStart} was ever sent');
+      else {
+        if (!start.opts || start.opts.frameId !== 0) bad.push('CASE deep-chain: the start went to ' + js(start.opts) + ', expected {frameId:0}');
+        if (js(start.msg.viewportPoint) !== js([520, 420])) bad.push('CASE deep-chain: the start carried viewportPoint ' + js(start.msg.viewportPoint) + ', expected [520,420] = mouse - win from 330');
+        if (typeof start.msg.token !== 'string' || !start.msg.token) bad.push('CASE deep-chain: the start carried no per-probe token');
+        if (start.msg.smartMode !== false) bad.push('CASE deep-chain: smartMode was ' + js(start.msg.smartMode));
+      }
+      if (!bcast) bad.push('CASE deep-chain: the {acProbeTok} broadcast was never sent');
+      else if (start && m.log.tabs.indexOf(bcast) > m.log.tabs.indexOf(start)) bad.push('CASE deep-chain: the token broadcast must come BEFORE the probe');
+      if (!m.log.inject.some(o => o && o.file === 'file43.js' && o.allFrames === true)) bad.push('CASE deep-chain: file43 was not injected into all frames: ' + js(m.log.inject));
+      if (js(m.measuredAt(0)) !== js([520, 420])) bad.push('CASE deep-chain: the top frame measured at ' + js(m.measuredAt(0)) + ', expected [520,420]');
+      if (js(m.measuredAt(1)) !== js([510, 400])) bad.push('CASE deep-chain: the child was measured at ' + js(m.measuredAt(1)) + ', expected the parent-transformed [510,400]');
+      if (js(m.measuredAt(2)) !== js([507, 396])) bad.push('CASE deep-chain: the grandchild was measured at ' + js(m.measuredAt(2)) + ', expected [507,396]');
+      if (m.log.swThrew.length) bad.push('CASE deep-chain: the SW probe listener threw: ' + js(m.log.swThrew));
+      [0, 1, 2].forEach(id => { if (m.frameErrors(id).length) bad.push('CASE deep-chain: frame ' + id + ' threw: ' + js(m.frameErrors(id))); });
+      if (Object.keys(m.probes()).length) bad.push('CASE deep-chain: a resolved probe stayed in the per-tab map: ' + js(Object.keys(m.probes())));
+      const topAns = m.answersSent(0)[0];
+      if (!topAns || topAns.top !== 1 || !Array.isArray(topAns.elemsFromPoint)) bad.push('CASE deep-chain: the top frame did not answer as the top of the chain: ' + js(m.answersSent(0)));
+      if (topAns && topAns.last !== 0) bad.push('CASE deep-chain: the top frame claimed last=' + js(topAns.last) + ' although its own hit was an IFRAME');
+      if (bcast && topAns && topAns.probeId !== bcast.msg.acProbeTok) bad.push('CASE deep-chain: the top answer carried probeId ' + js(topAns.probeId) + ' but the broadcast token was ' + js(bcast.msg.acProbeTok) + ' — the answer does not prove it belongs to THIS probe');
+      const deepAns = m.answersSent(2)[0];
+      if (deepAns && deepAns.last !== 1) bad.push('CASE deep-chain: the deepest frame did not set last:1 from its own DOM: ' + js(deepAns));
+
+      // ================= CASE race-page-wins (documented page influence) =====================
+      // relays are held, so the ONLY post that reaches frame 2 is the page's own re-post of the
+      // capability it observed in the relay aimed at its child: the hop's point is then page-chosen
+      // (the file43 header calls this out as raceable BY DESIGN) and the chain must still resolve.
+      m = makeModel(fullCfg({ holdInto: 2 }));
+      const pR = m.probe3e(false);
+      await tick();
+      const held12 = m.heldRelays(2).concat();
+      if (!held12.length) bad.push('CASE race-page-wins: the child never relayed a capability to its own child, so the page had nothing to observe: ' + js(m.relayPostsSeen(2)));
+      else {
+        const cap = held12[0].acCap;
+        if (typeof cap !== 'string') bad.push('CASE race-page-wins: the relay carried no string acCap: ' + js(held12[0]));
+        const before = m.measuredCount(2);
+        m.pagePost(2, { viewportPoint: [42, 43], acCap: cap, smartMode: false });   // the parent page re-posts with ITS OWN point
+        if (m.measuredAt(2) && js(m.measuredAt(2)) !== js([42, 43])) bad.push('CASE race-page-wins: the page-posted point was not used for the hop: ' + js(m.measuredAt(2)));
+        if (m.measuredCount(2) === before) bad.push('CASE race-page-wins: the page re-post never reached elementsFromPoint — the observer is blind, the verdict below would come from silence');
+        const sentByPage = m.answersSent(2).filter(s => s.acCap === cap);
+        if (sentByPage.length !== 1) bad.push('CASE race-page-wins: the re-posted capability produced ' + sentByPage.length + ' answers, expected 1 (canary: observer fired ' + m.pagePostsInto(2) + ' times)');
+        const flushed = m.flushRelays(2);           // the extension's own relay arrives AFTER the page's
+        if (flushed !== 1) bad.push('CASE race-page-wins: the held extension relay count is ' + flushed + ', expected 1');
+        if (m.answersSent(2).filter(s => s.acCap === cap).length !== 1) bad.push('CASE race-page-wins: a late extension relay for a CONSUMED capability was answered as well (first answer must win)');
+      }
+      const gotR = await awaitProbe(pR, 'race-page-wins');
+      if (gotR !== null) {
+        const f = chainOf(gotR);
+        if (f.indexOf(js(ENTRY.grandA)) < 0) bad.push('CASE race-page-wins: the page-posted hop lost the deepest entry: ' + f.join(' | '));
+        if (f[0] !== js(ENTRY.grandA)) bad.push('CASE race-page-wins: index 0 is ' + f[0] + ', expected the deepest frame ' + js(ENTRY.grandA));
+      }
+
+      // ================= CASE race-late (first answer wins, the page loses) ==================
+      // no holding: the extension's own relay is delivered first, so a page re-post of the same
+      // capability afterwards must produce NO second answer and no second measurement
+      m = makeModel(fullCfg());
+      const pL = m.probe3e(false);
+      await tick();
+      const seen = m.relayPostsSeen(2);
+      if (!seen.length || typeof seen[0].acCap !== 'string') bad.push('CASE race-late: the legitimate relay was never posted, so "the page loses" would be proved from silence: ' + js(m.relayPostsSeen(2)));
+      else {
+        const cap = seen[0].acCap;
+        const before = m.answersSent(2).length, beforeMeas = m.measuredCount(2);
+        m.pagePost(2, { viewportPoint: [11, 12], acCap: cap, elemsFromPoint: [['A', 'FORGED', 'x']], last: 1, probeSeq: 0 });
+        if (m.answersSent(2).length !== before) bad.push('CASE race-late: a post of an already-consumed capability produced a second answer (the isolated-world used-cap store is not consulted)');
+        if (m.measuredCount(2) !== beforeMeas) bad.push('CASE race-late: the consumed capability was still allowed to measure the frame');
+      }
+      const gotL = await awaitProbe(pL, 'race-late');
+      if (gotL !== null && js(gotL).indexOf('FORGED') >= 0) bad.push('CASE race-late: page-authored entry strings reached the chain: ' + js(gotL));
+
+      // ================= CASE flood-budget (S-4) =============================================
+      // A page may keep posting at a child all day; what that can buy is bounded twice over: the
+      // junk shapes are rejected inside the frame (no walk, no message) and the frame ACCEPTS at
+      // most __acMaxRelayPosts relay posts per probe, the counter reset by the token broadcast and
+      // by the top start. Both halves are measured here, and the resolved list must be unchanged.
+      const baseM = makeModel(fullCfg());
+      const baseChain = await awaitProbe(baseM.probe3e(false), 'flood-budget/baseline');
+      m = makeModel(fullCfg());
+      const pF = m.probe3e(false);
+      await tick();
+      {
+        const legit = m.answersSent(2).length;
+        if (legit !== 1) bad.push('CASE flood-budget: the extension relay itself produced ' + legit + ' answers in frame 2, expected 1 — the canary is broken, the ceiling below would be measured on silence');
+        for (let i = 0; i < 300; i++) m.pagePost(2, { viewportPoint: ['x', i], acCap: 'junkcap' + i });           // junk shape → local reject
+        for (let i = 0; i < 300; i++) m.pagePost(2, { viewportPoint: [7 + i, 8 + i], acCap: 'wcap' + i });         // well formed, unknown to the SW
+        const sent = m.answersSent(2).length;
+        if (sent > BOUNDS.maxRelayPosts) bad.push('CASE flood-budget: 600 page posts forced ' + sent + ' chrome.runtime.sendMessage calls out of frame 2, the ceiling is ' + BOUNDS.maxRelayPosts + ' per probe');
+        if (sent < BOUNDS.maxRelayPosts) bad.push('CASE flood-budget: frame 2 sent only ' + sent + ' messages for 600 posts — the counter (or the counter check) is not being exercised, a build with NO budget and no accepted posts would pass the check above');
+        if (m.measuredCount(2) > BOUNDS.maxRelayPosts) bad.push('CASE flood-budget: ' + m.measuredCount(2) + ' elementsFromPoint walks were forced out of 600 posts (the ceiling is ' + BOUNDS.maxRelayPosts + ')');
+        const gotF = await awaitProbe(pF, 'flood-budget');
+        if (gotF !== null) {
+          if (baseChain === null) bad.push('CASE flood-budget: the baseline chain never resolved, the comparison below is meaningless');
+          else if (js(gotF) !== js(baseChain)) bad.push('CASE flood-budget: the flood changed the resolved list — got ' + js(gotF) + ', baseline ' + js(baseChain));
+          else if (chainOf(gotF)[0] !== js(ENTRY.grandA)) bad.push('CASE flood-budget: index 0 is not the deepest frame after a flood: ' + chainOf(gotF).join(' | '));
+        }
+        // the counter must RESET for the next probe (the broadcast and the start both zero it):
+        // two probes back to back in the same frames must BOTH resolve the full chain
+        const pF2 = m.probe3e(false);
+        const gotF2 = await awaitProbe(pF2, 'flood-budget/second-probe');
+        if (gotF2 !== null) {
+          if (baseChain !== null && js(gotF2) !== js(baseChain)) bad.push('CASE flood-budget: the SECOND probe in the same frames resolved ' + js(gotF2) + ' — the relay budget was not reset, so every probe after a flood loses the deep hop');
+          if (m.answersSent(2).length <= BOUNDS.maxRelayPosts) bad.push('CASE flood-budget: frame 2 never sent again after the first probe (' + m.answersSent(2).length + ' total) — the reset above is unproven, the second chain may have come from cache');
+        }
+      }
+
+      // ================= CASE blanking (the S-2+S-4 pair, at the frame level) ================
+      // The pre-fix picture: a parent that can OBSERVE the capability aimed at its own child could
+      // blank that hop by posting a payload the child would try and fail to answer. Here every such
+      // shape is posted into the child BEFORE the extension's own relay, and each sub-case carries
+      // its own canary: the same post with a well-formed point must produce an answer in an
+      // otherwise identical model, otherwise "the blanking post changed nothing" is silence.
+      const blanking = [];
+      [['a string point', 'x'],
+        ['a NaN coordinate', [NaN, 1]],
+        ['an undefined coordinate', [undefined, 2]],
+        ['a wrong-length point', [1]],
+        ['a three-field point', [1, 2, 3]],
+        ['a zero point', 0],
+        ['a false point', false],
+        ['an object point', { 0: 1, 1: 2, length: 2 }],
+        // the two shapes BELOW are the only members of this list that tell the shipped strict test
+        // (`"number"!=typeof e[0]||!Number.isFinite(e[0])`) apart from the pre-S-4 COERCING one
+        // (`!Number.isFinite(+e[0])`): both are numeric under `+` and not under `typeof`. Without
+        // them every entry below is rejected by both implementations and this case cannot see the
+        // difference (reviewer mutation "relay-shape-coerces-again", 2026-12-31).
+        ['a numeric string point', ['10', '10']],
+        ['an object with valueOf', [{ valueOf: () => 1 }, 1]],
+        ['a point plus a forged last', 'x'],
+        ['a point plus a forged probeSeq', 'x'],
+      ].forEach(([what, pt], idx) => {
+        const data = { viewportPoint: pt, acCap: null };
+        if (/forged last/.test(what)) data.last = 1;
+        if (/forged probeSeq/.test(what)) data.probeSeq = 0;
+        // --- the blanking attempt -----------------------------------------------------------
+        const m2 = makeModel(fullCfg({ holdInto: 2 }));
+        const pB = m2.probe3e(false);
+        const runBlank = async () => {
+          await tick();
+          const seen = m2.relayPostsSeen(2);
+          const cap = seen.length && seen[0].acCap;
+          if (!cap) { bad.push('CASE blanking: ' + what + ' — the child was never handed a capability, nothing below can be concluded'); return; }
+          const payload = Object.assign({}, data, { acCap: cap });
+          m2.pagePost(2, payload);
+          const nAfter = vm.runInContext('window.__acRelayN||0', m2.byId[2].ctx);
+          vm.runInContext('globalThis.__c=' + JSON.stringify(cap), m2.byId[2].ctx);
+          const marked = vm.runInContext('!!(window.__acUsedCaps&&window.__acUsedCaps[globalThis.__c])', m2.byId[2].ctx);
+          if (nAfter !== 0) bad.push('CASE blanking: ' + what + ' was ACCEPTED by the frame (relay counter=' + nAfter + ') — a failed attempt now costs the hop, which is the pre-fix picture: ' + js(m2.answersSent(2)));
+          if (marked) bad.push('CASE blanking: ' + what + ' marked the capability used in the isolated world — the child can no longer answer its own relay: ' + js(m2.answersSent(2)));
+          if (m2.answersSent(2).length !== 0) bad.push('CASE blanking: ' + what + ' produced ' + m2.answersSent(2).length + ' answer(s) from a payload that cannot be measured: ' + js(m2.answersSent(2)));
+          if (m2.measuredCount(2) !== 0) bad.push('CASE blanking: ' + what + ' forced an elementsFromPoint walk: ' + m2.measuredCount(2));
+          if (!m2.pagePostsInto(2)) bad.push('CASE blanking: ' + what + ' — the harness delivered 0 posts, the zero above is silence');
+          const flushed = m2.flushRelays(2);
+          if (flushed !== 1) bad.push('CASE blanking: ' + what + ' — no held relay to deliver (held=' + flushed + '), the answer below is unproven');
+          const real = m2.answersSent(2).filter(x => x.acCap === cap);
+          if (real.length !== 1 || real[0].unable) bad.push('CASE blanking: ' + what + ' blanked the hop — the legitimate relay got ' + real.length + ' real answer(s): ' + js(m2.answersSent(2)));
+          const got = await awaitProbe(pB, 'blanking/' + what);
+          if (got !== null) {
+            const f = chainOf(got);
+            if (f[0] !== js(ENTRY.grandA)) bad.push('CASE blanking: ' + what + ' — index 0 is ' + f[0] + ', expected the deepest frame: ' + f.join(' | '));
+            if (f.indexOf(js(ENTRY.grandA)) < 0) bad.push('CASE blanking: ' + what + ' dropped the deepest frame from the chain: ' + f.join(' | '));
+          }
+        };
+        // --- the canary: the SAME channel, a well-formed point, must produce an answer --------
+        const m3 = makeModel(fullCfg({ holdInto: 2 }));
+        const pC = m3.probe3e(false);
+        const runCanary = async () => {
+          await tick();
+          const seen = m3.relayPostsSeen(2);
+          const cap = seen.length && seen[0].acCap;
+          if (!cap) return;
+          m3.pagePost(2, { viewportPoint: [21, 22], acCap: cap });
+          const a = m3.answersSent(2).filter(x => x.acCap === cap);
+          if (a.length !== 1 || a[0].unable) bad.push('CASE blanking: ' + what + ' — the CANARY is blind: a well-formed page post produced ' + js(m3.answersSent(2)) + ', so the zero answers above prove nothing');
+          if (!m3.frameErrors(2).length && !m3.measuredCount(2)) bad.push('CASE blanking: ' + what + ' — the canary never measured anything either, the isolated world is not wired');
+          m3.clock.advance(BOUNDS.maxMs + 5);
+          await awaitProbe(pC, 'blanking-canary/' + what);
+        };
+        // run them serially (both models are synchronous until the final await) and WAIT: a case
+        // that is not awaited can push into `bad` after check() has run, which reads as a pass
+        void idx;
+        blanking.push(runBlank().then(runCanary).catch(e => bad.push('CASE blanking: ' + what + ' threw: ' + ((e && e.stack) || e))));
+      });
+      await Promise.all(blanking);
+
+      // ================= CASE hops (the __acProbeMaxHops minting ceiling) ====================
+      // A deeper chain is minted ONLY by an accepted answer carrying a real relay, so the ceiling is
+      // measured by feeding exactly that: depths 1..maxHops must each get one capability and depth
+      // maxHops+1 must get none, and the merge must stop at maxHops+1 frames.
+      m = makeModel({ tabId: 15, frames: [] });
+      let settledH = null;
+      m.begin(15, 'probeH', l => { settledH = l; });
+      {
+        const p = m.probeFor(15);
+        const first = m.post({ acProbeAns: 1, top: 1, probeId: 'probeH', elemsFromPoint: [ENTRY.topA], last: 0, relay: [1, 1] }, { frameId: 0 });
+        let cap = first.reply && first.reply.acCap;
+        if (!cap) bad.push('CASE hops: the top answer minted no capability, reply=' + js(first.reply));
+        let seq = 0;
+        while (cap && seq < BOUNDS.maxHops + 3) {
+          const before = Object.keys(p.caps).length;
+          const r = m.post({ acProbeAns: 1, acCap: cap, elemsFromPoint: [['A', 'http://127.0.0.1:18791/__H' + (seq + 1) + '__.png', URLS.childPage]], last: 0, relay: [seq + 2, seq + 3] }, { frameId: seq + 1 });
+          if (!r.reply || r.reply.ok !== 1) bad.push('CASE hops: the depth-' + (seq + 1) + ' answer was rejected: ' + js(r.reply));
+          const minted = r.reply && r.reply.acCap;
+          const shouldMint = (seq + 1) < BOUNDS.maxHops;         // the answer at depth maxHops gets no child
+          if (shouldMint && !minted) bad.push('CASE hops: depth ' + (seq + 1) + ' proved an IFRAME hit but minted no capability');
+          if (!shouldMint && minted) bad.push('CASE hops: depth ' + (seq + 1) + ' minted ' + js(minted) + ' although __acProbeMaxHops=' + BOUNDS.maxHops + ' is reached — the chain can grow past the ceiling');
+          if (Object.keys(p.caps).length !== before + (shouldMint ? 1 : 0)) bad.push('CASE hops: the capability table grew by ' + (Object.keys(p.caps).length - before) + ' at depth ' + (seq + 1) + ', expected ' + (shouldMint ? 1 : 0));
+          if (!minted) break;
+          cap = minted; seq++;
+        }
+        if (p.maxSeq !== BOUNDS.maxHops) bad.push('CASE hops: the accepted chain reached maxSeq=' + p.maxSeq + ', expected ' + BOUNDS.maxHops);
+        if (Object.keys(p.caps).length !== BOUNDS.maxHops) bad.push('CASE hops: ' + Object.keys(p.caps).length + ' capabilities were minted, expected exactly ' + BOUNDS.maxHops);
+        m.clock.advance(BOUNDS.maxMs + 5);
+        if (settledH === null) bad.push('CASE hops: the deep probe never resolved');
+        else if (!Array.isArray(settledH)) bad.push('CASE hops: the deep probe resolved ' + js(settledH));
+        else {
+          const depths = settledH.filter(e => Array.isArray(e) && typeof e[1] === 'string' && /__H\d+__/.test(e[1])).map(e => +/__H(\d+)__/.exec(e[1])[1]).sort((a, b) => a - b);
+          if (depths.length !== BOUNDS.maxHops) bad.push('CASE hops: the resolved list carries ' + depths.length + ' deep entries, expected ' + BOUNDS.maxHops);
+          if (depths[depths.length - 1] !== BOUNDS.maxHops) bad.push('CASE hops: the deepest accepted entry is ' + depths[depths.length - 1] + ', expected ' + BOUNDS.maxHops);
+          if (chainOf(settledH)[0] !== js(['A', 'http://127.0.0.1:18791/__H' + BOUNDS.maxHops + '__.png', URLS.childPage])) bad.push('CASE hops: index 0 is ' + chainOf(settledH)[0] + ', expected the deepest accepted frame at depth ' + BOUNDS.maxHops);
+        }
+      }
+
+
+      // ================= CASE no-capability + self-post =====================================
+      m = makeModel(fullCfg());
+      const p2 = m.probe3e(false);
+      await tick();
+      const before2 = { a0: m.answersSent(0).length, a1: m.answersSent(1).length, a2: m.answersSent(2).length };
+      m.pagePost(1, { viewportPoint: [5, 5], probeSeq: 1, last: 1, elemsFromPoint: [['A', 'FORGED', 'f']] });
+      m.pagePost(1, { viewportPoint: [6, 6] });
+      m.pagePost(2, { viewportPoint: [8, 8], acCap: null, last: 1 });
+      m.pagePost(1, { viewportPoint: [7, 7], token: 'whatever' });
+      // the OLD shapes the page used to be able to drive (the pre-V6 protocol), now inert
+      m.pagePost(0, { elemsFromPoint: [['A', 'FORGED-TOP', 'x']], token: 'whatever' });
+      // a SELF-post (source === this frame's own window) must be ignored by `a.source != parent`
+      m.pagePost(1, { viewportPoint: [9, 9], acCap: (m.relayPostsSeen(1)[0] || {}).acCap || 'x', elemsFromPoint: [['A', 'FORGED-SELF', 'x']] }, 'self');
+      if (m.pagePostsInto(1) < 4) bad.push('CASE no-capability: the harness delivered only ' + m.pagePostsInto(1) + ' posts into frame 1 — the page channel is not wired, every "inert" below would be silence');
+      const got2 = await awaitProbe(p2, 'no-capability');
+      if (got2 !== null) {
+        if (js(got2).indexOf('FORGED') >= 0) bad.push('CASE no-capability: a page post put data into the chain: ' + js(got2));
+        if (m.answersSent(0).length !== before2.a0) bad.push('CASE no-capability: an answer-shaped {elemsFromPoint,token} post started a top probe (the deleted MV2 branch is reachable again)');
+        if (m.answersSent(1).length !== before2.a1) bad.push('CASE no-capability: capability-less posts produced ' + (m.answersSent(1).length - before2.a1) + ' extra answers in frame 1');
+        if (m.answersSent(2).length !== before2.a2) bad.push('CASE no-capability: a non-string acCap was accepted in frame 2');
+        const f2 = chainOf(got2);
+        [ENTRY.grandA, ENTRY.childIframe, ENTRY.topIframe].forEach(w => { if (f2.indexOf(js(w)) < 0) bad.push('CASE no-capability: the flood truncated the chain, ' + js(w) + ' is gone: ' + f2.join(' | ')); });
+      }
+
+      // ================= CASE self-post (isolated, real proof) ===============================
+      // The relay aimed at frame 1 is held, so frame 1 still holds an UNUSED capability: the only
+      // difference between the two posts below is WHOSE window is `event.source`.
+      m = makeModel(stalledCfg({ holdInto: 1 }));
+      const pS = m.probe3e(false);
+      await tick();
+      const seen1 = m.relayPostsSeen(1);
+      if (!seen1.length || typeof seen1[0].acCap !== 'string') bad.push('CASE self-post: the extension never posted a capability into frame 1, so both posts below would be inert for the same (wrong) reason: ' + js(seen1));
+      const prS = m.probeFor(7);
+      const capS = prS && Object.keys(prS.caps).find(k => prS.caps[k] === 1 && !prS.used[k]);
+      if (!capS) bad.push('CASE self-post: no unused depth-1 capability existed to hand to the frame itself (caps=' + js(prS && prS.caps) + ')');
+      else if (capS !== seen1[0].acCap) bad.push('CASE self-post: the capability the page observed is not the one the SW minted: ' + js(seen1[0].acCap) + ' vs ' + js(capS));
+      else {
+        const before = m.answersSent(1).length, beforeMeas = m.measuredCount(1);
+        m.pagePost(1, { viewportPoint: [3, 3], acCap: capS }, 'self');
+        if (m.answersSent(1).length !== before) bad.push('CASE self-post: a frame accepted its OWN post (source === its own window) — the MV2 `a.source != parent` rule is gone');
+        if (m.measuredCount(1) !== beforeMeas) bad.push('CASE self-post: the self-post still measured the frame (the source check is not the first gate)');
+        m.pagePost(1, { viewportPoint: [3, 3], acCap: capS });                  // same data, from the parent: must work
+        if (m.answersSent(1).length !== before + 1) bad.push('CASE self-post: the SAME post from the parent was also ignored (' + (m.answersSent(1).length - before) + ' answers) — the negative above proves nothing');
+        if (m.measuredCount(1) !== beforeMeas + 1) bad.push('CASE self-post: the accepted parent post did not measure the frame — the canary is blind');
+        if (js(m.measuredAt(1)) !== js([3, 3])) bad.push('CASE self-post: the accepted post measured at ' + js(m.measuredAt(1)) + ', expected the posted [3,3]');
+        const rep = m.lastReplyFor(x => x.acCap === capS);
+        if (!rep || rep.ok !== 1) bad.push('CASE self-post: the parent-posted answer was not accepted by the SW: ' + js(rep));
+      }
+      m.clock.advance(BOUNDS.maxMs + 5);
+      await awaitProbe(pS, 'self-post');
+
+      // ================= CASE re-parenting (the ACCEPTED residual, measured) =====================
+      // A capability carries a DEPTH, never a frame: the SW redeems it for whichever frame presents it,
+      // so a page that sees the capability aimed at ITSELF can hand it to its OWN child (a postMessage
+      // whose `event.source` is that child's parent, which is exactly what the shipped `a.source !=
+      // parent` gate needs) and the child's ISOLATED world redeems it. The result is the residual
+      // Docs/GOTCHAS.md lists as accepted: the child's DOM lands at the PARENT's depth, and because the
+      // merge sorts by descending seq it becomes index 0 — the entry file95's `_Ut`/`_ji(e,0,1)` matches
+      // — while the SW still believes that depth belongs to the parent. This case is what makes the doc
+      // claim MEASURED rather than argued (reviewer re-audit 2026-12-31).
+      {
+        // the canary / before-picture: on the same bytes and topology a LEGIT run puts every frame's own
+        // list at its own depth and the deepest frame (2) at index 0, depth 2.
+        const ok = makeModel(fullCfg());
+        const pOk = ok.probe3e(false);
+        await tick();
+        const gotOk = await awaitProbe(pOk, 're-parenting/baseline');
+        const okProbe = ok.probeFor(7);
+        if (gotOk === null) bad.push('CASE re-parenting: the baseline (legit) probe never resolved, the comparison below is silence');
+        else if (okProbe && okProbe.maxSeq !== 2) bad.push('CASE re-parenting: in the legit run the deepest slot is ' + okProbe.maxSeq + ', expected 2 — the baseline topology is not what this case assumes');
+        if (ok.answersSent(1).length !== 1) bad.push('CASE re-parenting: the CANARY is blind — frame 1 did not answer its own capability in the legit run (' + js(ok.answersSent(1)) + '), so its silence below proves nothing');
+        if (gotOk !== null && chainOf(gotOk)[0] !== js(ENTRY.grandA)) bad.push('CASE re-parenting: the legit chain does not start with the deepest frame: ' + chainOf(gotOk).join(' | '));
+
+        // the hijack: the relay aimed at frame 1 is HELD by the harness, so frame 1's isolated world
+        // never redeems cap1 and frame 2 is never handed anything. The only post frame 2 ever receives
+        // is the parent page handing down the capability it observed.
+        const mm = makeModel(fullCfg({ holdInto: 1 }));
+        const pH = mm.probe3e(false);
+        await tick();
+        const seenHeld = mm.heldRelays(1);
+        const cap1 = seenHeld.length && seenHeld[0].acCap;
+        if (!cap1) bad.push('CASE re-parenting: the capability aimed at frame 1 was never minted/posted, nothing below can be concluded');
+        else if (mm.relayPostsSeen(2).length !== 0) bad.push('CASE re-parenting: frame 2 was legitimately handed ' + mm.relayPostsSeen(2).length + ' post(s), so an answer from it is not proof of the hand-off');
+        else if (mm.answersSent(1).length !== 0) bad.push('CASE re-parenting: frame 1 answered although its relay is held: ' + js(mm.answersSent(1)));
+        else {
+          // the accepted answer can close the probe and drop it from the map inside this same call, so
+          // hold the object reference BEFORE the post and read the final state from it afterwards.
+          const p = mm.probeFor(7);
+          mm.pagePost(2, { viewportPoint: [7, 8], acCap: cap1 });   // source defaults to frame 1 = frame 2's parent
+          const hijack = mm.answersSent(2).filter(x => x.acCap === cap1);
+          if (hijack.length !== 1) bad.push('CASE re-parenting: the child did NOT redeem its parent\'s capability — ' + js(mm.answersSent(2)) + ' (canary: ' + mm.pagePostsInto(2) + ' post(s) delivered, frame=' + js(mm.debugInfo(2)) + ')');
+          else {
+            if (hijack[0].last !== 1) bad.push('CASE re-parenting: the child did not compute last from its own DOM: ' + js(hijack[0]));
+            if (!hijack[0].elemsFromPoint || !hijack[0].elemsFromPoint.some(e => e[1] === 'http://127.0.0.1:18791/__GRAND_GAMMA__.png')) bad.push('CASE re-parenting: the answer is not the CHILD\'s document: ' + js(hijack[0].elemsFromPoint));
+            if (mm.measuredCount(2) !== 1) bad.push('CASE re-parenting: the child did not walk (count=' + mm.measuredCount(2) + '), the answer is unproven');
+            if (js(mm.measuredAt(2)) !== js([7, 8])) bad.push('CASE re-parenting: the walk did not use the page-chosen point: ' + js(mm.measuredAt(2)));
+            const rep = mm.lastReplyFor(x => x.acCap === cap1);
+            if (!rep || rep.ok !== 1) bad.push('CASE re-parenting: the SW rejected the child\'s use of the parent\'s capability: ' + js(rep) + ' — if this ever says drop:"cap"/"frame", the residual is CLOSED and Docs/GOTCHAS.md must be rewritten');
+            if (!p) bad.push('CASE re-parenting: the probe was not in the map at the moment of the answer');
+            else {
+              if (p.maxSeq !== 1) bad.push('CASE re-parenting: the child\'s list was slotted at depth ' + p.maxSeq + ', expected the PARENT\'s depth 1 — the residual this case pins is gone');
+              if (p.bySeq[1] !== 1) bad.push('CASE re-parenting: depth 1 is not marked filled: ' + js(p.bySeq));
+              if (Object.keys(p.caps).length !== 1) bad.push('CASE re-parenting: ' + Object.keys(p.caps).length + ' capabilities were minted, expected exactly 1 (the child redeemed the parent\'s, no deeper mint)');
+              if (p.parts.length !== 2 || p.parts.some(x => x.seq > 1)) bad.push('CASE re-parenting: the chain has slots outside the parent\'s depth: ' + js(p.parts.map(x => x.seq)));
+              if (!p.used[cap1]) bad.push('CASE re-parenting: the SW did not mark the parent\'s capability used — a second redemption would be possible');
+            }
+            const got = await awaitProbe(pH, 're-parenting/hijack');
+            if (got === null) bad.push('CASE re-parenting: the hijacked probe never resolved');
+            else {
+              const f = chainOf(got);
+              if (f[0] !== js(ENTRY.grandA)) bad.push('CASE re-parenting: index 0 is ' + f[0] + ', expected the CHILD\'s entry — the accepted residual does not reproduce: ' + f.join(' | '));
+              if (f.indexOf(js(ENTRY.childA)) >= 0 || f.indexOf(js(ENTRY.childIframe)) >= 0) bad.push('CASE re-parenting: the parent answered for its own depth, this is not the re-parented picture: ' + f.join(' | '));
+              // exactly the child's list (1 entry) + the top's own list (2 entries): the parent's slot is
+              // filled by a frame one level deeper, and nothing else is in the chain.
+              if (f.length !== 3 || f[1] !== js(ENTRY.topIframe) || f[2] !== js(ENTRY.topA)) bad.push('CASE re-parenting: unexpected chain shape: ' + f.join(' | '));
+              const fOk = gotOk === null ? null : chainOf(gotOk);
+              if (!fOk) bad.push('CASE re-parenting: no legit baseline chain to compare against');
+              else if (fOk.length !== 5) bad.push('CASE re-parenting: the legit baseline chain is ' + fOk.length + ' entries, expected 5 — this comparison is not what it claims: ' + fOk.join(' | '));
+              else if (fOk.indexOf(js(ENTRY.childA)) < 0) bad.push('CASE re-parenting: the legit baseline is missing the parent\'s own entry, the difference below is not the residual: ' + fOk.join(' | '));
+            }
+          }
+        }
+        mm.clock.advance(BOUNDS.maxMs + 5);
+        await awaitProbe(pH, 're-parenting/cleanup');
+      }
+
+      // ================= CASE capability =====================================================
+      m = makeModel(stalledCfg());
+      const p3 = m.probe3e(false);
+      await tick();
+      const probe3 = m.probeFor(7);
+      if (!probe3) bad.push('CASE capability: the stalled probe is not in the map (the map or the model is wrong)');
+      const childAns = m.answersSent(1)[0];
+      if (!childAns || typeof childAns.acCap !== 'string') bad.push('CASE capability: frame 1 answered without a capability: ' + js(m.answersSent(1)));
+      else {
+        const dup = m.post({ acProbeAns: 1, acCap: childAns.acCap, elemsFromPoint: [ENTRY.grandA] }, { frameId: 1 });
+        if (!dup.answered || !dup.reply || dup.reply.ok !== 0 || dup.reply.drop !== 'cap-used') bad.push('CASE capability: a CONSUMED capability was accepted again, reply=' + js(dup.reply));
+        const second = m.post({ acProbeAns: 1, acCap: childAns.acCap, elemsFromPoint: [ENTRY.grandA] }, { frameId: 1 });
+        if (!second.reply || second.reply.drop !== 'cap-used') bad.push('CASE capability: a second answer for one capability was not dropped with the documented "cap-used", reply=' + js(second.reply));
+        const before = m.answersSent(1).length;
+        m.pagePost(1, { viewportPoint: [3, 3], acCap: childAns.acCap, elemsFromPoint: [['A', 'FORGED2', 'x']] });
+        if (m.answersSent(1).length !== before) bad.push('CASE capability: re-posting a consumed capability produced a second answer (the isolated-world used-cap store is not consulted)');
+        void before;
+      }
+      if (probe3 && probe3.done) bad.push('CASE capability: the probe closed although the deepest frame never answered (done must only come from a last:1 or a timer)');
+      if (probe3 && !m.clock.pending().length) bad.push('CASE capability: a pending probe armed no timer — a frame that dies would hang the hover chain forever');
+      m.clock.advance(BOUNDS.maxMs + 5);
+      const got3 = await awaitProbe(p3, 'capability');
+      if (got3 !== null) {
+        if (js(got3).indexOf('FORGED2') >= 0) bad.push('CASE capability: the page supplied entry strings: ' + js(got3));
+        const f3 = chainOf(got3);
+        if (f3.indexOf(js(ENTRY.childIframe)) < 0) bad.push('CASE capability: a probe that never got the deepest answer lost the accepted depth-1 entry: ' + f3.join(' | '));
+      }
+
+      // ================= CASE probeSeq =======================================================
+      m = makeModel(stalledCfg());
+      const p4 = m.probe3e(false);
+      await tick();
+      const probe4 = m.probeFor(7);
+      if (!probe4) bad.push('CASE probeSeq: the stalled probe is not in the map');
+      else {
+        const fresh = Object.keys(probe4.caps).find(k => probe4.caps[k] === 2 && !probe4.used[k]);
+        if (!fresh) bad.push('CASE probeSeq: no unused depth-2 capability existed to test with (caps=' + js(probe4.caps) + ')');
+        else {
+          const rep = m.post({ acProbeAns: 1, acCap: fresh, probeSeq: 0, elemsFromPoint: [ENTRY.grandA], last: 1 }, { frameId: 2 });
+          if (!rep.reply || rep.reply.ok !== 1) bad.push('CASE probeSeq: a valid depth-2 answer was rejected: ' + js(rep.reply));
+          if (probe4.maxSeq !== 2) bad.push('CASE probeSeq: a page-named probeSeq:0 moved the slot (maxSeq=' + probe4.maxSeq + ', expected 2 — the depth must come from the SW mint table)');
+          const ok3 = m.lastReplyFor(x => x.acCap === fresh);
+          if (ok3 && ok3.acCap) bad.push('CASE probeSeq: the last frame of the chain minted a deeper capability ' + js(ok3.acCap) + ' despite last:1');
+          const after = m.post({ acProbeAns: 1, acCap: fresh, probeSeq: 0, elemsFromPoint: [ENTRY.grandA], last: 1 }, { frameId: 2 });
+          // the slot cannot be re-opened: either the capability is spent (probe still open) or the
+          // last:1 answer already closed the probe and this is a stale post into a dead probe
+          if (!after.reply || after.reply.ok !== 0 || (after.reply.drop !== 'cap-used' && after.reply.drop !== 'sender')) bad.push('CASE probeSeq: the page re-tried a filled slot and it was accepted, reply=' + js(after.reply));
+          if (probe4.maxSeq !== 2) bad.push('CASE probeSeq: the retry moved the slot (maxSeq=' + probe4.maxSeq + ')');
+        }
+      }
+      m.clock.advance(BOUNDS.maxMs + 5);
+      await awaitProbe(p4, 'probeSeq');
+
+      // ================= CASE last ===========================================================
+      m = makeModel(fullCfg());
+      const p5 = m.probe3e(false);
+      await tick();
+      const deep = m.answersSent(2)[0];
+      if (!deep || deep.last !== 1) bad.push('CASE last: the deepest frame did not compute last:1 from its own DOM: ' + js(m.answersSent(2)));
+      const mid = m.answersSent(1)[0];
+      if (!mid || mid.last !== 0) bad.push('CASE last: a frame whose own hit was an IFRAME claimed last=' + js(mid && mid.last) + ' (its own DOM says the chain continues)');
+      if (mid && !Array.isArray(mid.relay)) bad.push('CASE last: an IFRAME hit carried no relay point: ' + js(mid));
+      if (mid && !mid.elemsFromPoint.some(e => e[1] === 'http://127.0.0.1:18791/grand.html')) bad.push('CASE last: the frame did not answer with its OWN DOM entries: ' + js(mid.elemsFromPoint));
+      const got5 = await awaitProbe(p5, 'last');
+      if (got5 !== null && chainOf(got5).indexOf(js(ENTRY.grandA)) < 0) bad.push('CASE last: the chain was truncated: ' + js(got5));
+      // a page post cannot set the flag: forged last/probeSeq/elemsFromPoint stay inert. The relay
+      // into frame 2 is held, so the ONLY thing that can make that frame speak is the page's post —
+      // and what it answers is still its OWN document, never what the post carried.
+      m = makeModel(fullCfg({ holdInto: 2 }));
+      const p6 = m.probe3e(false);
+      await tick();
+      const seen6 = m.relayPostsSeen(2);
+      const capFor = seen6.length && seen6[0].acCap;
+      if (!capFor) bad.push('CASE last: the deepest frame was never handed a capability, so "the page cannot set last" would be proved from silence');
+      else {
+        m.pagePost(2, { viewportPoint: [9, 9], acCap: capFor, last: 1, probeSeq: 7, elemsFromPoint: [['A', 'FORGED-LAST', 'x']] });
+        const sent = m.answersSent(2).filter(x => x.acCap === capFor);
+        if (sent.length !== 1) bad.push('CASE last: the re-posted capability produced ' + sent.length + ' answers, expected 1 (canary: ' + m.pagePostsInto(2) + ' post(s) delivered)');
+        else {
+          if (sent[0].last !== 1) bad.push('CASE last: the deepest frame did not answer last:1 from its own DOM: ' + js(sent[0]));
+          if (!Array.isArray(sent[0].elemsFromPoint) || !sent[0].elemsFromPoint.some(e => e[1] === 'http://127.0.0.1:18791/__GRAND_GAMMA__.png')) bad.push('CASE last: the frame did not answer with its OWN DOM entries: ' + js(sent[0].elemsFromPoint));
+          if (sent[0].elemsFromPoint.some(e => e[1] === 'FORGED-LAST')) bad.push('CASE last: the page-authored entry string was sent: ' + js(sent[0].elemsFromPoint));
+          const rep = m.lastReplyFor(x => x.acCap === capFor);
+          if (rep && rep.acCap) bad.push('CASE last: an answer whose frame reported last:1 minted ' + js(rep.acCap) + ' — the SW must not mint beyond a last answer');
+        }
+        const before6 = m.answersSent(2).length;
+        m.flushRelays(2);
+        if (m.answersSent(2).length !== before6) bad.push('CASE last: the late extension relay for the consumed capability produced a second answer');
+      }
+      await awaitProbe(p6, 'last');
+      // a frame whose topmost hit is NOT an iframe mints no capability (the chain ends there)
+      m = makeModel({ tabId: 8, dpr: 1, mouseWin: MOUSE_WIN, frames: [{ id: 0, url: URLS.topPage, hits: [GRAND_A] }] });
+      const p8 = m.probe3e(false);
+      await tick();
+      const only = m.answersSent(0)[0];
+      if (!only || only.last !== 1) bad.push('CASE last: a top frame whose hit was not an IFRAME did not answer last:1: ' + js(m.answersSent(0)));
+      if (only && only.relay !== undefined) bad.push('CASE last: a non-IFRAME top hit carried a relay point: ' + js(only.relay));
+      const pr8 = m.probeFor(8);
+      if (pr8 && Object.keys(pr8.caps).length) bad.push('CASE last: a non-IFRAME answer minted a deeper capability: ' + js(Object.keys(pr8.caps)));
+      await awaitProbe(p8, 'last');
+
+      // ================= CASE contiguity =====================================================
+      // The early close must fire on a complete chain, and the depth must stay the SW's: now that
+      // the page cannot name a depth, `__acProbeContiguous` is a DEFENCE-IN-DEPTH guard that a page
+      // can no longer reach by itself (the only way into it is a slot that never filled, which the
+      // timers handle). So this case asserts both halves: the guard does not close a chain across a
+      // hole (the hole is forced on the internal state, the one way left to reach it), and a
+      // page-named seq cannot manufacture one.
+      m = makeModel({ tabId: 9, frames: [] });
+      let settledA = null;
+      const pa = m.begin(9, 'probeA', l => { settledA = l; });
+      if (!pa) bad.push('CASE contiguity: __acProbeBegin returned nothing');
+      else {
+        const d0 = m.post({ acProbeAns: 1, top: 1, probeId: 'probeA', elemsFromPoint: [ENTRY.topA], last: 0, relay: [1, 1] }, { frameId: 0 });
+        const cap1 = d0.reply && d0.reply.acCap;
+        if (!cap1) bad.push('CASE contiguity: a top answer carrying a relay minted no capability, reply=' + js(d0.reply));
+        const d1 = m.post({ acProbeAns: 1, acCap: cap1, elemsFromPoint: [ENTRY.childA], last: 0, relay: [2, 2] }, { frameId: 1 });
+        const cap2 = d1.reply && d1.reply.acCap;
+        if (!cap2) bad.push('CASE contiguity: the depth-1 answer minted no capability, reply=' + js(d1.reply));
+        m.post({ acProbeAns: 1, acCap: cap2, elemsFromPoint: [ENTRY.grandA], last: 1 }, { frameId: 2 });
+        if (settledA === null) bad.push('CASE contiguity: a contiguous 0..maxSeq chain with last:1 did not close at once (it must not wait for the settle window)');
+        else {
+          const f = chainOf(settledA);
+          if (f[0] !== js(ENTRY.grandA)) bad.push('CASE contiguity: index 0 is ' + f[0] + ', expected the deepest frame: ' + f.join(' | '));
+          [ENTRY.grandA, ENTRY.childA, ENTRY.topA].forEach(w => { if (f.indexOf(js(w)) < 0) bad.push('CASE contiguity: the resolved chain lost ' + js(w) + ': ' + f.join(' | ')); });
+        }
+        if (!pa.done) bad.push('CASE contiguity: a closed probe is not marked done (its timers would still fire)');
+        if (Object.keys(m.probes()).length) bad.push('CASE contiguity: a closed probe stayed in the per-tab map');
+      }
+      // a page-named depth cannot open a hole: seq/probeSeq/maxSeq in the message are ignored
+      m = makeModel({ tabId: 10, frames: [] });
+      let settledB = null;
+      const pb = m.begin(10, 'probeB', l => { settledB = l; });
+      if (!pb) bad.push('CASE contiguity: __acProbeBegin returned nothing for the seq case');
+      else {
+        const e0 = m.post({ acProbeAns: 1, top: 1, probeId: 'probeB', elemsFromPoint: [ENTRY.topA], last: 0, relay: [1, 1] }, { frameId: 0 });
+        const cb1 = e0.reply && e0.reply.acCap;
+        if (!cb1) bad.push('CASE contiguity: no capability for the seq test, reply=' + js(e0.reply));
+        else {
+          m.post({ acProbeAns: 1, acCap: cb1, elemsFromPoint: [ENTRY.childA], last: 0, relay: [2, 2], seq: 7, probeSeq: 7, maxSeq: 7 }, { frameId: 1 });
+          if (pb.maxSeq !== 1) bad.push('CASE contiguity: a page-claimed seq:7 moved the slot (maxSeq=' + pb.maxSeq + ', expected 1 — the depth is minted by the SW, not named by the post)');
+          if (settledB !== null) bad.push('CASE contiguity: the probe closed while its own depth table was not contiguous');
+          if (pb.done) bad.push('CASE contiguity: done was set across a hole');
+          // force the hole the guard exists for (the page cannot reach it any more) and show the
+          // early close refuses to fire across it
+          const cb2 = (() => { const r = m.lastReplyFor(x => x.acCap === cb1); return r && r.acCap; })();
+          if (!cb2) bad.push('CASE contiguity: the depth-1 answer minted no capability for the hole test');
+          else {
+            delete pb.bySeq[1];
+            m.post({ acProbeAns: 1, acCap: cb2, elemsFromPoint: [ENTRY.grandA], last: 1 }, { frameId: 2 });
+            if (settledB !== null) bad.push('CASE contiguity: the early close fired across a hole in 0..maxSeq (the guard is not consulted)');
+            m.clock.advance(BOUNDS.maxMs + 5);
+            if (settledB === null) bad.push('CASE contiguity: a chain with a hole never resolved (the timers must end the probe, not the guard)');
+            else if (chainOf(settledB).indexOf(js(ENTRY.grandA)) < 0) bad.push('CASE contiguity: a hole made the accepted deepest entries disappear: ' + chainOf(settledB).join(' | '));
+          }
+        }
+      }
+
+      // ================= CASE gate ===========================================================
+      m = makeModel({ tabId: 11, frames: [] });
+      m.begin(11, 'probeG', () => {});
+      [
+        ['a top claim from frame 1', { acProbeAns: 1, top: 1, probeId: 'probeG', elemsFromPoint: [ENTRY.topA] }, { frameId: 1 }, { ok: 0, drop: 'frame' }],
+        ['a top claim with no sender tab', { acProbeAns: 1, top: 1, probeId: 'probeG', elemsFromPoint: [ENTRY.topA] }, { tab: undefined, frameId: 0 }, { ok: 0, drop: 'sender' }],
+        ['a child answer from frame 0', { acProbeAns: 1, acCap: 'nope', elemsFromPoint: [ENTRY.topA] }, { frameId: 0 }, { ok: 0, drop: 'frame' }],
+        ['an unknown capability', { acProbeAns: 1, acCap: 'nope', elemsFromPoint: [ENTRY.topA] }, { frameId: 3 }, { ok: 0, drop: 'cap' }],
+        ['an answer of another probe', { acProbeAns: 1, top: 1, probeId: 'OTHER', elemsFromPoint: [ENTRY.topA] }, { frameId: 0 }, { ok: 0, drop: 'probe-id' }],
+        ['a foreign extension sender', { acProbeAns: 1, top: 1, probeId: 'probeG', elemsFromPoint: [ENTRY.topA] }, { id: 'foreign', frameId: 0 }, { ok: 0, drop: 'sender' }],
+        ['a foreign tab id', { acProbeAns: 1, top: 1, probeId: 'probeG', elemsFromPoint: [ENTRY.topA] }, { tab: { id: 12 }, frameId: 0 }, { ok: 0, drop: 'sender' }],
+        ['no probe for that tab', { acProbeAns: 1, top: 1, probeId: 'probeG', elemsFromPoint: [ENTRY.topA] }, { tab: { id: 999 }, frameId: 0 }, { ok: 0, drop: 'sender' }],
+      ].forEach(([what, msg, sender, want]) => {
+        const r = m.post(msg, sender);
+        if (!r.answered || !r.reply || r.reply.ok !== want.ok || r.reply.drop !== want.drop) bad.push('CASE gate: ' + what + ' → ' + js(r.reply) + ', expected ' + js(want));
+      });
+      const one = m.post({ acProbeAns: 1, top: 1, probeId: 'probeG', elemsFromPoint: [ENTRY.topA], last: 0, relay: [1, 1] }, { frameId: 0 });
+      if (!one.reply || one.reply.ok !== 1 || !one.reply.acCap) bad.push('CASE gate: the first top answer was rejected or minted nothing: ' + js(one.reply));
+      const twice = m.post({ acProbeAns: 1, top: 1, probeId: 'probeG', elemsFromPoint: [ENTRY.topA], last: 0 }, { frameId: 0 });
+      if (!twice.reply || twice.reply.ok !== 0 || twice.reply.drop !== 'seq') bad.push('CASE gate: depth 0 was filled twice, reply=' + js(twice.reply));
+      // S-3: `relay` is the ONLY gate in front of minting a deeper hop, so junk must not pass.
+      // +null / +"" / +[] all coerce to 0, so a Number.isFinite(+x) test alone buys a free hop.
+      [['string coordinates', ['1', '2']],
+        ['null coordinates', [null, null]],
+        ['null and empty string', [null, '']],
+        ['empty-string coordinates', ['', '']],
+        ['array coordinates', [[], []]],
+        ['an empty relay', []],
+        ['a bare string relay', ''],
+        ['an array-like object', { 0: 1, 1: 2, length: 2 }],
+        ['a one-field relay', [1]],
+        ['a three-field relay', [1, 2, 3]],
+        ['a NaN coordinate', [NaN, 1]],
+      ].forEach(([what, relay], i) => {
+        const id = 'probeJ' + i;
+        m.begin(11, id, () => {});
+        const p = m.probeFor(11);
+        const before = p ? Object.keys(p.caps).length : -1;
+        const r = m.post({ acProbeAns: 1, top: 1, probeId: id, elemsFromPoint: [ENTRY.topA], last: 0, relay }, { frameId: 0 });
+        if (!r.reply || r.reply.ok !== 1) bad.push('CASE gate: a top answer with ' + what + ' was rejected: ' + js(r.reply));
+        if (r.reply && r.reply.acCap) bad.push('CASE gate: ' + what + ' bought a deeper capability anyway: ' + js(r.reply.acCap));
+        const now = m.probeFor(11);
+        if (now && Object.keys(now.caps).length !== before) bad.push('CASE gate: ' + what + ' minted a hop without a real point (' + js(relay) + ')');
+      });
+      m.begin(11, 'probeG2', () => {});
+      const rpG2 = m.probeFor(11);
+      const beforeG2 = rpG2 ? Object.keys(rpG2.caps).length : -1;
+      const realRelay = m.post({ acProbeAns: 1, top: 1, probeId: 'probeG2', elemsFromPoint: [ENTRY.topA], last: 0, relay: [3, 4] }, { frameId: 0 });
+      if (!realRelay.reply || !realRelay.reply.acCap) bad.push('CASE gate: a REAL relay [3,4] minted no capability (the S-3 checks above would pass on a build that never mints): ' + js(realRelay.reply));
+      const rpG2b = m.probeFor(11);
+      if (rpG2b && Object.keys(rpG2b.caps).length !== beforeG2 + 1) bad.push('CASE gate: [3,4] minted ' + (Object.keys(rpG2b.caps).length - beforeG2) + ' capabilities, expected exactly 1');
+      const liveCap = realRelay.reply && realRelay.reply.acCap;
+      if (!liveCap) bad.push('CASE gate: no live capability to test the redeem rules with');
+      else {
+        const wrongProbe = m.post({ acProbeAns: 1, acCap: liveCap, probeId: 'OTHER', elemsFromPoint: [ENTRY.childA] }, { frameId: 1 });
+        if (!wrongProbe.reply || wrongProbe.reply.ok !== 0 || wrongProbe.reply.drop !== 'probe-id') bad.push('CASE gate: a live capability was redeemed for ANOTHER probe, reply=' + js(wrongProbe.reply));
+        const otherFrame = m.post({ acProbeAns: 1, acCap: liveCap, elemsFromPoint: [ENTRY.childA] }, { frameId: 7 });
+        // DOCUMENTED (not a hole): the capability is bound to the probe and to a NON-ZERO frame, not
+        // to one specific frameId — a sibling can redeem it only by being that frame's own page, and
+        // the depth it lands in is still the SW's. Asserted as shipped so a change is a decision.
+        if (!otherFrame.reply || otherFrame.reply.ok !== 1) bad.push('CASE gate: a non-zero frameId could not redeem a capability at all: ' + js(otherFrame.reply));
+        const topRedeem = m.post({ acProbeAns: 1, acCap: liveCap, elemsFromPoint: [ENTRY.childA] }, { frameId: 0 });
+        if (!topRedeem.reply || topRedeem.reply.ok !== 0 || topRedeem.reply.drop !== 'frame') bad.push('CASE gate: frame 0 redeemed a child capability, reply=' + js(topRedeem.reply));
+        const redeem = m.post({ acProbeAns: 1, acCap: liveCap, elemsFromPoint: [ENTRY.childA], last: 1 }, { frameId: 1 });
+        if (!redeem.reply || redeem.reply.ok !== 0 || (redeem.reply.drop !== 'cap-used' && redeem.reply.drop !== 'sender')) bad.push('CASE gate: a redeemed capability was spent twice, reply=' + js(redeem.reply));
+      }
+      const otherShape = m.post({ type: 'execUserFuncResult', id: 1 }, { frameId: 0 });
+      if (otherShape.answered || otherShape.reply !== null) bad.push('CASE gate: a non-probe message was answered (' + js(otherShape.reply) + ') — the other listeners of this extension lose the channel');
+
+      // ================= CASE payload ========================================================
+      m = makeModel({ tabId: 12, frames: [] });
+      m.begin(12, 'probeP', () => {});
+      const over = [];
+      for (let i = 0; i < 33; i++) over.push(['A', 'http://127.0.0.1:18791/' + i + '.png', URLS.topPage]);
+      const longBad = new Array(2050).join('x');           // 2049 chars, one over the cap
+      const longOk = new Array(2049).join('x');            // exactly 2048
+      if (longOk.length !== BOUNDS.maxStr || longBad.length !== BOUNDS.maxStr + 1) bad.push('CASE payload: the length fixtures are wrong (' + longOk.length + '/' + longBad.length + ' vs the shipped ' + BOUNDS.maxStr + '), the two checks below would be meaningless');
+      [
+        ['33 entries', over],
+        ['4 fields in one entry', [['A', 'http://h/a.png', 'http://h/p', 'extra']]],
+        ['a 2049-char field', [['A', longBad, 'http://h/p']]],
+        ['an empty entry', [[]]],
+        ['a non-array payload', 'not-an-array'],
+        ['a non-string field', [['A', 42, 'http://h/p']]],
+        ['no payload at all', undefined],
+      ].forEach(([what, payload]) => {
+        const r = m.post({ acProbeAns: 1, top: 1, probeId: 'probeP', elemsFromPoint: payload, last: 0 }, { frameId: 0 });
+        if (!r.reply || r.reply.ok !== 0 || r.reply.drop !== 'payload') bad.push('CASE payload: ' + what + ' → ' + js(r.reply) + ', expected {ok:0,drop:"payload"} (a bad payload must contribute nothing, not be merged)');
+        const p = m.probeFor(12);
+        if (p && p.parts.some(x => x.seq === 0)) bad.push('CASE payload: ' + what + ' still contributed a part');
+      });
+      m.begin(12, 'probeP32', () => {});
+      const ok32 = m.post({ acProbeAns: 1, top: 1, probeId: 'probeP32', elemsFromPoint: over.slice(0, 32), last: 0 }, { frameId: 0 });
+      if (!ok32.reply || ok32.reply.ok !== 1) bad.push('CASE payload: 32 entries × 3 fields were rejected: ' + js(ok32.reply));
+      m.begin(12, 'probePStr', () => {});
+      const okStr = m.post({ acProbeAns: 1, top: 1, probeId: 'probePStr', elemsFromPoint: [['A', longOk, 'http://h/p']], last: 0 }, { frameId: 0 });
+      if (!okStr.reply || okStr.reply.ok !== 1) bad.push('CASE payload: a 2048-char field was rejected: ' + js(okStr.reply));
+      const p32 = m.probeFor(12);
+      if (p32 && p32.parts.filter(x => x.seq === 0).length > 1) bad.push('CASE payload: depth 0 was filled by more than one accepted answer (a rejected payload contributed): ' + js(p32.parts));
+
+      // ================= CASE unable =========================================================
+      // (A1) S-4: a junk point is rejected BY THE FRAME, before any walk or SW round trip, so a flood
+      // of malformed posts must cost nothing and answer nothing. The well-formed relay afterwards
+      // still gets a real answer (the attempt was free, not spent).
+      // The last two entries are the only ones here that the shipped strict shape test rejects while
+      // the pre-S-4 COERCING one (`!Number.isFinite(+e[0])`) accepts — they are what makes this case
+      // bite on mutation "relay-shape-coerces-again"; the rest are rejected by both.
+      for (const [what, pt] of [['a string point', 'x'], ['a NaN coordinate', [NaN, 1]], ['a one-field point', [1]], ['a too-long point', [1, 2, 3]], ['an object point', {}], ['a null point', null], ['a numeric point', 7], ['a numeric string point', ['10', '10']], ['an object with valueOf', [{ valueOf: () => 1 }, 1]]]) {
+        const mm = makeModel(fullCfg({ holdInto: 2 }));
+        const pp = mm.probe3e(false);
+        await tick();
+        {
+          const seen = mm.relayPostsSeen(2);
+          const cap = seen.length && seen[0].acCap;
+          if (!cap) bad.push('CASE unable: ' + what + ' — frame 2 was never handed a capability, so the silence below proves nothing');
+          else {
+            mm.pagePost(2, { viewportPoint: pt, acCap: cap });
+            if (mm.frameErrors(2).length) bad.push('CASE unable: ' + what + ' threw in the isolated world: ' + js(mm.frameErrors(2)));
+            if (mm.measuredCount(2) !== 0) bad.push('CASE unable: ' + what + ' reached elementsFromPoint — the S-4 local reject is gone and a junk flood now costs a walk: ' + js(mm.debugInfo(2)));
+            if (mm.answersSent(2).length !== 0) bad.push('CASE unable: ' + what + ' produced an answer ' + js(mm.answersSent(2)) + ', expected none (canary: ' + mm.pagePostsInto(2) + ' post(s) delivered, frame=' + js(mm.debugInfo(2)) + ')');
+            const flushed = mm.flushRelays(2);
+            if (flushed !== 1) bad.push('CASE unable: ' + what + ' — no held relay to flush, the following verdict is silence');
+            const real = mm.answersSent(2).filter(x => x.acCap === cap);
+            if (real.length !== 1 || real[0].unable) bad.push('CASE unable: ' + what + ' — after a junk post the legitimate relay got no real answer: ' + js(mm.answersSent(2)));
+          }
+          const resa = await awaitProbe(pp, 'unable/' + what);
+          if (resa !== null) {
+            const fa = chainOf(resa);
+            if (fa[0] !== js(ENTRY.grandA)) bad.push('CASE unable: ' + what + ' — index 0 is ' + fa[0] + ', expected the deepest frame: ' + fa.join(' | '));
+          }
+        }
+      }
+      // (A2) a frame that genuinely cannot answer (the walk throws, e.g. a detached document) reports
+      // "could not answer": no data, no deeper capability, the chain is not closed by it, and per S-2
+      // the capability is NOT spent — the same hop can still produce a real answer later.
+      {
+        const mm = makeModel(Object.assign(fullCfg({ holdInto: 2 }), { throwAt: 2 }));
+        const pp = mm.probe3e(false);
+        await tick();
+        const seen = mm.relayPostsSeen(2);
+        const cap = seen.length && seen[0].acCap;
+        if (!cap) bad.push('CASE unable: no capability for the dead-frame case');
+        else {
+          mm.pagePost(2, { viewportPoint: [5, 6], acCap: cap });
+          if (mm.frameErrors(2).length) bad.push('CASE unable: the dead-frame path threw out of the isolated world: ' + js(mm.frameErrors(2)));
+          const sent = mm.answersSent(2).filter(x => x.acCap === cap);
+          if (sent.length !== 1 || sent[0].unable !== 1) bad.push('CASE unable: a frame whose walk throws produced ' + js(mm.answersSent(2)) + ', expected one unable:1 answer (canary: ' + mm.pagePostsInto(2) + ' post(s) delivered)');
+          if (sent.length && sent[0].elemsFromPoint !== undefined) bad.push('CASE unable: a failed attempt carried data: ' + js(sent[0]));
+          const rep = mm.lastReplyFor(x => x.acCap === cap);
+          if (!rep || rep.ok !== 1 || !rep.unable) bad.push('CASE unable: the SW reply to a dead frame was ' + js(rep) + ', expected {ok:1,unable:1}');
+          if (rep && rep.acCap) bad.push('CASE unable: a failed attempt minted a deeper capability: ' + js(rep.acCap));
+          if (mm.probeFor(7) && mm.probeFor(7).done) bad.push('CASE unable: a failed attempt closed the probe — a dead frame must leave the slot empty and let the timers end the probe');
+          const after = mm.post({ acProbeAns: 1, acCap: cap, elemsFromPoint: [ENTRY.grandA], last: 1 }, { frameId: 2 });
+          if (!after.reply || after.reply.ok !== 1) bad.push('CASE unable: a failed attempt SPENT the capability (a page can blank the hop by making one attempt fail), reply=' + js(after.reply));
+          mm.clock.advance(BOUNDS.maxMs + 5);
+        }
+        const resa = await awaitProbe(pp, 'unable/dead-frame');
+        if (resa !== null && chainOf(resa).indexOf(js(ENTRY.grandA)) < 0) bad.push('CASE unable: the recovered deepest entry is missing from the chain: ' + chainOf(resa).join(' | '));
+      }
+      // (A2b) S-2 RE-ARM: an accepted "could not answer" must re-arm the settle window. The clock is
+      // advanced to just before the deadline of the timer armed BEFORE the attempt (the top answer's),
+      // the failed attempt happens there, and the probe must still be open AFTER that old deadline —
+      // deleting `__acProbeArm(p)` from the accepted-unable path resolves it at the old deadline and
+      // this case goes RED (reviewer mutation "unable-no-longer-re-arms", 2026-12-31) — and must then
+      // resolve when the re-armed window elapses (a dead frame must not hang the chain either).
+      {
+        const mm = makeModel(Object.assign(fullCfg({ holdInto: 2 }), { throwAt: 2 }));
+        const pp = mm.probe3e(false);
+        let reArmSettled = null;
+        pp.then(v => { if (reArmSettled === null) reArmSettled = { value: v }; },
+          e => { if (reArmSettled === null) reArmSettled = { error: String((e && e.message) || e) }; });
+        await tick();
+        const seen = mm.relayPostsSeen(2);
+        const cap = seen.length && seen[0].acCap;
+        if (!cap) bad.push('CASE unable: no capability for the re-arm case — the check below would be silence');
+        else {
+          if (reArmSettled !== null) bad.push('CASE unable: the probe resolved before the attempt was even made: ' + js(reArmSettled));
+          mm.clock.advance(BOUNDS.settleMs - 50);   // the top answer's settle timer is still pending
+          await tick();
+          if (reArmSettled !== null) bad.push('CASE unable: the probe resolved before the failed attempt — no window left to re-arm, the verdict below is silence: ' + js(reArmSettled));
+          mm.pagePost(2, { viewportPoint: [5, 6], acCap: cap });
+          const sent = mm.answersSent(2).filter(x => x.acCap === cap);
+          const rep = mm.lastReplyFor(x => x.acCap === cap);
+          if (sent.length !== 1 || sent[0].unable !== 1) bad.push('CASE unable: the re-arm case produced ' + js(mm.answersSent(2)) + ', expected one unable:1 answer (canary: ' + mm.pagePostsInto(2) + ' post(s) delivered, frame=' + js(mm.debugInfo(2)) + ')');
+          if (!rep || rep.ok !== 1 || !rep.unable) bad.push('CASE unable: the SW reply in the re-arm case was ' + js(rep) + ', expected {ok:1,unable:1} — without an ACCEPTED attempt there is nothing to re-arm on');
+          if (reArmSettled !== null) bad.push('CASE unable: the accepted "unable" resolved the probe on the spot: ' + js(reArmSettled));
+          mm.clock.advance(BOUNDS.settleMs - 1);     // past the old deadline, inside the re-armed window
+          await tick();
+          if (reArmSettled !== null) bad.push('CASE unable: the probe ended on the settle timer armed BEFORE the failed attempt — the accepted "unable" did not re-arm the window, so one frame that cannot answer truncates the probe: ' + js(reArmSettled));
+          mm.clock.advance(BOUNDS.settleMs + 5);     // past the re-armed deadline
+          await tick();
+          if (reArmSettled === null) bad.push('CASE unable: the probe never resolved after the settle window re-armed by the accepted "unable" elapsed — a dead frame now hangs it past the timers');
+        }
+        await awaitProbe(pp, 'unable/re-arm');
+      }
+      // (A3) a top start whose point is not two numbers must not hang the chain: the top frame answers
+      // "could not answer", depth 0 is filled once, and the probe resolves.
+      {
+        const mm = makeModel(Object.assign(fullCfg(), { mouseWin: { mouse: { x: 'a', y: null }, win: { x: 0, y: 0, w: 100, h: 100 } } }));
+        const pp = mm.probe3e(false);
+        await tick();
+        const top = mm.answersSent(0)[0];
+        if (!top || top.unable !== 1) bad.push('CASE unable: a top frame with an unusable point did not answer unable:1: ' + js(mm.answersSent(0)));
+        mm.clock.advance(BOUNDS.maxMs + 5);
+        const resa = await awaitProbe(pp, 'unable/top');
+        if (resa === null) bad.push('CASE unable: the top unable path never resolved');
+        else if (!Array.isArray(resa)) bad.push('CASE unable: the top unable path resolved ' + js(resa) + ', expected an array');
+        else if (resa.length && resa.some(e => !Array.isArray(e))) bad.push('CASE unable: the top unable path resolved junk: ' + js(resa));
+      }
+      // (B) SW level (S-2): a failed attempt must not blank a hop for free — the capability stays
+      // UNREDEEMED and only the attempt counter burns, bounded by __acProbeMaxUnable.
+      m = makeModel({ tabId: 13, frames: [] });
+      m.begin(13, 'probeU', () => {});
+      const uCapAns = m.post({ acProbeAns: 1, top: 1, probeId: 'probeU', elemsFromPoint: [ENTRY.topA], last: 0, relay: [1, 1] }, { frameId: 0 });
+      const uCap = uCapAns.reply && uCapAns.reply.acCap;
+      if (!uCap) bad.push('CASE unable: no capability to test S-2 with, reply=' + js(uCapAns.reply));
+      else {
+        const a1 = m.post({ acProbeAns: 1, acCap: uCap, unable: 1 }, { frameId: 1 });
+        if (!a1.reply || a1.reply.ok !== 1 || !a1.reply.unable) bad.push('CASE unable: the first failed attempt was not accepted: ' + js(a1.reply));
+        const a2 = m.post({ acProbeAns: 1, acCap: uCap, unable: 1 }, { frameId: 1 });
+        if (!a2.reply || a2.reply.ok !== 1 || !a2.reply.unable) bad.push('CASE unable: the second failed attempt was not accepted (the counter must bound attempts, not the first failure): ' + js(a2.reply));
+        const a3 = m.post({ acProbeAns: 1, acCap: uCap, unable: 1 }, { frameId: 1 });
+        if (!a3.reply || a3.reply.ok !== 0 || a3.reply.drop !== 'unable') bad.push('CASE unable: attempts beyond __acProbeMaxUnable=' + BOUNDS.maxUnable + ' were not dropped with "unable": ' + js(a3.reply) + ' — a page that can observe the hop could otherwise burn it without limit');
+        const real = m.post({ acProbeAns: 1, acCap: uCap, elemsFromPoint: [ENTRY.childA], last: 1 }, { frameId: 1 });
+        if (!real.reply || real.reply.ok !== 1) bad.push('CASE unable: a failed attempt SPENT the capability (the hop is blankable for free), reply=' + js(real.reply));
+        m.clock.advance(BOUNDS.maxMs + 5);
+      }
+      // (C) a missing point never starts anything
+      m = makeModel(stalledCfg());
+      const p7 = m.probe3e(false);
+      await tick();
+      const before7 = m.answersSent(1).length;
+      m.pagePost(1, { acCap: 'anything' });
+      m.pagePost(1, { viewportPoint: null, acCap: 'anything' });
+      if (m.pagePostsInto(1) < 2) bad.push('CASE unable: the harness delivered ' + m.pagePostsInto(1) + ' posts into frame 1, expected 2 — the negative below would be silence');
+      if (m.answersSent(1).length !== before7) bad.push('CASE unable: a post with no usable viewportPoint started a probe (it must be ignored, not answered unable)');
+      if (m.measuredCount(1) === 0) bad.push('CASE unable: frame 1 was never measured in this model, the harness is blind here');
+      m.clock.advance(BOUNDS.maxMs + 5);
+      await awaitProbe(p7, 'unable/missing-point');
+      // and a top "cannot answer" fills depth 0 exactly once (depth 0 must never stay empty waiting
+      // on a document that cannot answer), without ever being filled twice
+      m = makeModel({ tabId: 14, frames: [] });
+      m.begin(14, 'probeT14', () => {});
+      const un = m.post({ acProbeAns: 1, top: 1, probeId: 'probeT14', unable: 1 }, { frameId: 0 });
+      if (!un.reply || un.reply.ok !== 1 || !un.reply.unable) bad.push('CASE unable: the top unable answer was ' + js(un.reply) + ', expected {ok:1,unable:1}');
+      const un2 = m.post({ acProbeAns: 1, top: 1, probeId: 'probeT14', unable: 1 }, { frameId: 0 });
+      if (!un2.reply || un2.reply.ok !== 0 || un2.reply.drop !== 'seq') bad.push('CASE unable: depth 0 was filled twice by failed attempts, reply=' + js(un2.reply));
+      const late = m.post({ acProbeAns: 1, top: 1, probeId: 'probeT14', elemsFromPoint: [ENTRY.topA], last: 1 }, { frameId: 0 });
+      if (!late.reply || late.reply.ok !== 0 || late.reply.drop !== 'seq') bad.push('CASE unable: a real top answer replaced the failed one (depth 0 must stay filled once), reply=' + js(late.reply));
+      m.clock.advance(BOUNDS.maxMs + 5);
+      if (Object.keys(m.probes()).length) bad.push('CASE unable: the probe never resolved after an unable top answer');
+
+      // ================= CASE per-tab ========================================================
+      m = makeModel({ tabId: 21, frames: [] });
+      let resA = null, resB = null;
+      m.begin(21, 'probeA21', l => { resA = l; });
+      m.begin(22, 'probeB22', l => { resB = l; });
+      if (!m.probes()[21] || !m.probes()[22]) bad.push('CASE per-tab: the probe map is not keyed by tab: ' + js(Object.keys(m.probes())));
+      const cross = m.post({ acProbeAns: 1, top: 1, probeId: 'probeA21', elemsFromPoint: [ENTRY.topA], last: 1 }, { tab: { id: 22 }, frameId: 0 });
+      if (!cross.reply || cross.reply.ok !== 0 || cross.reply.drop !== 'probe-id') bad.push('CASE per-tab: tab 22 accepted tab 21 probe answer: ' + js(cross.reply));
+      const ra = m.post({ acProbeAns: 1, top: 1, probeId: 'probeA21', elemsFromPoint: [ENTRY.topA], last: 1 }, { tab: { id: 21 }, frameId: 0 });
+      if (!ra.reply || ra.reply.ok !== 1) bad.push('CASE per-tab: tab 21 answer rejected: ' + js(ra.reply));
+      const rb = m.post({ acProbeAns: 1, top: 1, probeId: 'probeB22', elemsFromPoint: [ENTRY.childA], last: 1 }, { tab: { id: 22 }, frameId: 0 });
+      if (!rb.reply || rb.reply.ok !== 1) bad.push('CASE per-tab: tab 22 answer rejected: ' + js(rb.reply));
+      if (!resA || js(resA) !== js([ENTRY.topA])) bad.push('CASE per-tab: tab 21 resolved ' + js(resA) + ', expected only its own chain');
+      if (!resB || js(resB) !== js([ENTRY.childA])) bad.push('CASE per-tab: tab 22 resolved ' + js(resB) + ', expected only its own chain');
+      if (Object.keys(m.probes()).length) bad.push('CASE per-tab: resolved probes stayed in the map: ' + js(Object.keys(m.probes())));
+      // a second probe in the SAME tab must not leave the first one able to resolve
+      let resOld = null, resNew = null;
+      m.begin(21, 'probeOld', l => { resOld = l; });
+      m.begin(21, 'probeNew', l => { resNew = l; });
+      if (resOld === null) bad.push('CASE per-tab: replacing a probe in the same tab left the old fin pending (a stale resolve could reach the old hover action)');
+      const stale = m.post({ acProbeAns: 1, top: 1, probeId: 'probeOld', elemsFromPoint: [ENTRY.topA], last: 1 }, { tab: { id: 21 }, frameId: 0 });
+      if (!stale.reply || stale.reply.ok !== 0 || stale.reply.drop !== 'probe-id') bad.push('CASE per-tab: the superseded probe still accepted answers: ' + js(stale.reply));
+      m.post({ acProbeAns: 1, top: 1, probeId: 'probeNew', elemsFromPoint: [ENTRY.topA], last: 1 }, { tab: { id: 21 }, frameId: 0 });
+      if (resNew === null) bad.push('CASE per-tab: the current probe did not resolve on a contiguous last:1 answer');
+
+      // ================= CASE timers =========================================================
+      m = makeModel({ tabId: 31, frames: [] });
+      let res31 = null;
+      m.begin(31, 'probeS', l => { res31 = l; });
+      m.clock.advance(BOUNDS.maxMs - 1);
+      if (res31 !== null) bad.push('CASE timers: total silence resolved before the absolute cap');
+      m.clock.advance(1);
+      if (js(res31) !== '[]') bad.push('CASE timers: total silence resolved ' + js(res31) + ', expected [] at the __acProbeMaxMs cap');
+      m = makeModel({ tabId: 32, frames: [] });
+      let res32 = null;
+      m.begin(32, 'probeT', l => { res32 = l; });
+      const tAns = m.post({ acProbeAns: 1, top: 1, probeId: 'probeT', elemsFromPoint: [ENTRY.topA], last: 0 }, { frameId: 0 });
+      if (!tAns.reply || tAns.reply.ok !== 1) bad.push('CASE timers: the top answer was rejected: ' + js(tAns.reply));
+      m.clock.advance(BOUNDS.settleMs - 1);
+      if (res32 !== null) bad.push('CASE timers: the collection closed before the settle window expired');
+      m.clock.advance(1);
+      if (js(res32) !== js([ENTRY.topA])) bad.push('CASE timers: after the settle window the probe resolved ' + js(res32) + ', expected the one delivered entry');
+
+      // ================= CASE lastError ======================================================
+      m = makeModel({ tabId: 41, frames: [] });
+      m.begin(41, 'probeR', () => {});
+      [
+        { acProbeAns: 1, top: 1, probeId: 'probeR', elemsFromPoint: [ENTRY.topA], last: 1 },
+        { acProbeAns: 1, top: 1, probeId: 'WRONG', elemsFromPoint: [ENTRY.topA] },
+        { acProbeAns: 1, acCap: 'unknown', elemsFromPoint: [ENTRY.topA] },
+        { acProbeAns: 1, top: 1, probeId: 'probeR', elemsFromPoint: 'nope' },
+        { acProbeAns: 1, acCap: 'unknown', unable: 1 },
+        { acProbeAns: 1, top: 1, probeId: 'probeR' },
+      ].forEach(msg => {
+        const r = m.post(msg, { frameId: 0 });
+        if (!r.answered) bad.push('CASE lastError: ' + js(msg) + ' was never answered — the frame logs Unchecked runtime.lastError for every probe');
+      });
+      if (m.log.swThrew.length) bad.push('CASE lastError: answering a message threw: ' + js(m.log.swThrew));
+
+      // ================= CASE listenerOk =====================================================
+      m = makeModel({ tabId: 51, frames: [] });
+      if (m.listenerOk() !== true) bad.push('CASE listenerOk: a working registration did not report true: ' + js(m.listenerOk()) + ' (registrations=' + m.log.registrations + ')');
+      if (m.log.registrations !== 1) bad.push('CASE listenerOk: the shipped block registered ' + m.log.registrations + ' listeners');
+      const broken = runBrokenRegistration(aggSrc);
+      if (broken.ok !== false) bad.push('CASE listenerOk: a refusing addListener left __acProbeListenerOk=' + js(broken.ok) + ' — a silent registration failure would resolve every probe [] and read as an empty chain');
+      if (!broken.lines.some(l => l.indexOf('error:') === 0 && l.indexOf('probe answer listener NOT registered') >= 0)) bad.push('CASE listenerOk: the failure is not reported through console.error (sw.js stubs log/warn when advOpts.logSw is off, so a warn would be invisible exactly when it matters): ' + js(broken.lines));
+      if (broken.lines.some(l => l.indexOf('warn:') === 0 && l.indexOf('probe answer listener NOT registered') >= 0)) bad.push('CASE listenerOk: the failure is reported on console.warn, which sw.js stubs out whenever advOpts.logSw is off — the line would never be seen: ' + js(broken.lines));
+      if (broken.lines.some(l => l.indexOf('log:') === 0 && l.indexOf('probe answer listener NOT registered') >= 0)) bad.push('CASE listenerOk: the failure is reported on console.log (also stubbed by sw.js): ' + js(broken.lines));
+      if (broken.threw) bad.push('CASE listenerOk: the failure path itself threw: ' + broken.threw);
+      finish();
+    }).catch(e => { bad.push('the in-process run threw: ' + ((e && e.stack) || e)); finish(); });
+
+    function runBrokenRegistration(src) {
+      const lines = [];
+      try {
+        const ctx = vm.createContext({
+          console: { log: x => lines.push('log:' + String(x)), error: x => lines.push('error:' + String(x)), info: x => lines.push('info:' + String(x)), warn: x => lines.push('warn:' + String(x)) },
+          setTimeout: (fn, ms) => { void fn; void ms; return 0; }, clearTimeout: () => {},
+          _Yk: { runtime: { get onMessage() { return { addListener: () => { throw new Error('registration refused'); } }; }, id: EXT }, tabs: { sendMessage: () => {} } },
+          _Tj: EXT, _Vy: () => cb => cb({}), _Lk: (a, b, cb) => cb && cb({}), _Ua: 330, _hs: 16, _Ae: 0, _Qi: 8,
+          _cd: {}, _aj: () => cb => cb('p'), _wj: () => cb => cb([]), _Jw: a => Array.isArray(a), _Aw: () => {},
+        });
+        vm.runInContext(src + '\nglobalThis.__ok = __acProbeListenerOk;\n', ctx);
+        return { ok: vm.runInContext('__ok', ctx), lines, threw: null };
+      } catch (e) { return { ok: null, lines, threw: String((e && e.message) || e) }; }
+    }
+  }
+}
+
+// ---------- B69. V2 closure: runInPageCtx(func) answers from the injection (rewritten 2026-12-31) ----------
+// WHY REWRITTEN: the old B69 was five greps on the design that 9dd589f DELETED (a
+// {funcName,args} invoke post plus an answer gated by w.data.acN===__acN), so it was RED AT
+// HEAD — red because the build is fine and the design it described is gone. A grep also
+// cannot express the one distinction the closure rests on: a COLLAPSED null (nobody answered)
+// versus a TAGGED undefined (the function answered). Same reason B46 was rewritten.
+// WHAT SHIPPED (9dd589f, confirmed by an independent review): the FUNC branch of W() in
+// mv3-build/file77.js injects a body that RUNS the user function and returns a TAGGED
+// ENVELOPE — {ok:1,v:<encoded>} or {ok:0,error:<message>} — as the COMPLETION VALUE of
+// chrome.userScripts.execute. Args and result go through the repo codec (__acEnc/__acDec,
+// the same functions sw.js injects into that world); a guard fails the call loudly when the
+// codec is missing in that world. runInPageCtx("funcExecLstnr",…) survives only as the
+// installer sw.js no-ops (asserted below: without that no-op the listener would be LIVE in
+// the page again); the MAIN-world proxy in sw.js stays for other callers and must stay silent.
+// WHAT RUNS: the SHIPPED bytes — the callback runner `(f,l)=>q=>{…}` and the no-answer tail
+// from file77.js, __acEncVal/__acDecVal from sw.js — compiled in a vm. Only the browser is
+// stood in for, and only with measured facts (Test/LIVE-BASELINE.md §7 C/D/E/G/I/J/L/O,
+// re-measured live 2026-12-30; the two reviewer facts — a DOM node arrives as {} and a
+// function/Symbol as undefined, both SILENTLY — are asserted as behaviour in scenarios 10/11):
+//   • userScripts.execute AWAITs a thenable completion value and FULFILS;
+//   • a sync throw, an async throw and a rejected promise all collapse to result null;
+//   • undefined / a function / a Symbol collapse to null; only own ENUMERABLE props survive,
+//     so a DOM node (its props live on the prototype) arrives as {};
+//   • the transport delivers (resp && resp.result) || {}, so a collapsed null arrives as {}
+//     and is the ONLY thing that can read as "no answer" (the file48 give-up / dedup no-op).
+// A page that hooks window.postMessage cannot break or feed the call: scenario 1b runs with
+// the page's postMessage/addEventListener throwing on use, and the value still arrives.
+{
+  const bad = [];
+  const f77 = fs.readFileSync(path.join(MV3, 'file77.js'), 'utf8');
+  const f77C = acStripComments(f77);
+  const sw = fs.readFileSync(path.join(MV3, 'sw.js'), 'utf8');
+
+  // ---- extraction: a missing piece is a FAIL, never a silent skip ------------------------
+  const RUNNER_HEAD = '(f,l)=>q=>';
+  let runnerSrc = null, tailSrc = null;
+  const rAt = f77.indexOf(RUNNER_HEAD);
+  if (rAt < 0) bad.push('file77.js: the FUNC-branch callback runner "' + RUNNER_HEAD + '{" is gone — the design changed again, rewrite this pin');
+  else {
+    const inside = acBraceBlock(f77, rAt + RUNNER_HEAD.length);
+    if (inside === null) bad.push('file77.js: the runner body never closes — extraction aborted');
+    else runnerSrc = RUNNER_HEAD + '{' + inside + '}';
+  }
+  const acFnSource = (src, name) => {
+    const i = src.indexOf('function ' + name + '(');
+    if (i < 0) return null;
+    const brace = src.indexOf('{', i);
+    const inside = acBraceBlock(src, brace);
+    return inside === null ? null : src.slice(i, brace + 1) + inside + '}';
+  };
+  const encSrc = acFnSource(sw, '__acEncVal');
+  const decSrc = acFnSource(sw, '__acDecVal');
+  if (!encSrc || !decSrc) bad.push('sw.js: __acEncVal/__acDecVal could not be extracted — the run would not use the shipped codec');
+  const tailM = /if\(null==c\)throw"[^"]*";if\(c\.error\)throw c\.error;return c\.result/.exec(f77);
+  if (tailM) tailSrc = tailM[0];
+  else bad.push('file77.js: the FUNC branch has no no-answer tail (if(null==c)throw…;if(c.error)throw…;return c.result)');
+
+  // ---- static: the round trip through the page stays deleted, the load-bearing bytes stay ----
+  const nGuard = f77C.split('no answer from the page context (timeout)').length - 1;
+  if (nGuard < 2) bad.push('file77.js: BOTH runInPageCtx branches must keep the no-answer guard, found ' + nGuard);
+  if (f77C.includes('window.postMessage({funcName:')) bad.push('file77.js: a {funcName,…} invoke post is back — a MAIN-world listener could run the user function with page-chosen args (the measured residual, LIVE-BASELINE §8)');
+  if (!/if \(g === "funcExecLstnr"\) \{\s*c\(\{\}\);\s*return;\s*\}/.test(sw)) bad.push('sw.js: runInPageCtx("funcExecLstnr") is no longer a no-op — the message listener the shipped runner passes would be installed in the page');
+  const pIdx = sw.indexOf('var acProxy');
+  if (pIdx < 0) bad.push('sw.js: the MAIN-world proxy literal is gone');
+  else {
+    const pEnd = sw.indexOf('run(acProxy', pIdx);
+    const proxySrc = sw.slice(pIdx, pEnd > pIdx ? pEnd : pIdx + 3000);
+    if (!/R\.acN=K/.test(proxySrc)) bad.push('sw.js: the proxy no longer stamps the secret into the ANSWER');
+    if (/console\.(warn|log|error|info)\(/.test(proxySrc)) bad.push('sw.js: the proxy logs — the page can read the secret out of its own console');
+  }
+  if (AC_BUNDLED.bundled) {
+    if (runnerSrc && !AC_BUNDLED.code.includes(acStripComments(runnerSrc))) bad.push('sw_core_bundle.js: the file77 runner is NOT the shipped bytes — stale bundle, rebuild per Docs/BUNDLE-BUILD.md');
+    if (!AC_BUNDLED.code.includes('if(null==c)throw"no answer from the page context (timeout)"')) bad.push('sw_core_bundle.js: the file77 no-answer tail is missing — stale bundle');
+    // the codec guard must be in the SHIPPED bundle too: a bundle built from older bytes would keep
+    // calling __acEnc/__acDec with no type check and the whole tag-only rule would be dead in the
+    // browser while this pin stayed green on the loose file
+    if (!/if\("string"!=typeof f\|\|"function"!=typeof __acEnc\|\|"function"!=typeof __acDec\)throw"runInPageCtx: the user-script codec is unavailable in this world"/.test(AC_BUNDLED.code)) bad.push('sw_core_bundle.js: the file77 codec guard (typeof f + typeof __acEnc/__acDec + the "codec is unavailable" message) is not in the shipped bundle — the bundle is older than the guard, rebuild per Docs/BUNDLE-BUILD.md');
+    if (AC_BUNDLED.code.includes('window.postMessage({funcName:')) bad.push('sw_core_bundle.js: a {funcName,…} invoke post is in the bundle');
+  } else bad.push('sw_core_bundle.js unreadable');
+
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    check('V2 closure: runInPageCtx(func) answers from the injection — tagged envelope, codec guard, collapse-only no answer, no page round trip (2026-12-31)',
+      bad.length === 0, bad.length ? bad.join('; ') : 'shipped runner+codec+tail run in-process (13 scenarios) + bundle parity');
+  };
+
+  if (!(runnerSrc && tailSrc && encSrc && decSrc)) { finish(); } else {
+    // ---- the stand-in browser (rules above are measured, not assumed) -------------------
+    // NOTE on what is and is not shipped here: the runner, the codec and the no-answer tail are the
+    // SHIPPED bytes (extracted above and compiled verbatim). The `runInPageCtx` below is a STAND-IN,
+    // not the sw.js MAIN-world proxy: it exists only to hand the injected code to a fake
+    // chrome.userScripts.execute and to record what the runner asked for. The real proxy is asserted
+    // separately, as bytes, above (the `var acProxy` / R.acN=K / no-console checks), so nothing in
+    // this block can pass by modelling the proxy the way we would like it to behave.
+    const quiet = { log() {}, warn() {}, error() {}, info() {}, debug() {} };
+    const deepEq = (a, b) => { try { return JSON.stringify(a) === JSON.stringify(b); } catch (e) { return false; } };
+    // a DOM node: own props NON-enumerable (they live on the prototype), so the codec —
+    // which walks own enumerable props — encodes it as {} and nothing is reported.
+    const mkNode = tag => {
+      const o = {};
+      Object.defineProperty(o, 'nodeType', { value: 1, enumerable: false });
+      Object.defineProperty(o, 'nodeName', { value: String(tag).toUpperCase(), enumerable: false });
+      return o;
+    };
+    const collapseCompletion = cv => {
+      if (cv === undefined || cv === null) return null;
+      if (typeof cv === 'function' || typeof cv === 'symbol') return null;
+      try { return JSON.parse(JSON.stringify(cv)); } catch (e) { return null; }
+    };
+    const scenario = (userFn, args, opts) => {
+      opts = opts || {};
+      const seen = { forms: [], injections: [], productPosts: 0, productListeners: 0, qCalls: 0, first: undefined, hung: false, threw: '' };
+      const sandbox = {
+        console: quiet,
+        window: {},
+        runInPageCtx: function (g, e) {
+          // the shipped sw.js normalisation comes first: runInPageCtx({code}) is a ONE-argument
+          // call (g holds the object); runInPageCtx("name", fn) is the installer form.
+          if (e === undefined) { e = g; g = undefined; }
+          if (typeof g === 'string') { seen.forms.push('install:' + g); return cb => { if (cb) cb({}); }; }
+          seen.forms.push('code');
+          const code = (e && typeof e.code === 'string') ? e.code : null;
+          seen.injections.push(code);
+          return async function (cb) {
+            let collapsed = null;
+            if (opts.completionOverride !== undefined) collapsed = opts.completionOverride;
+            else if (code !== null) {
+              const win = {};
+              win.postMessage = function (data) { seen.productPosts++; if (opts.pageHooksThrow) throw new Error('the page hooked postMessage'); };
+              win.addEventListener = function (t) { seen.productListeners++; if (opts.pageHooksThrow) throw new Error('the page hooked addEventListener'); };
+              win.removeEventListener = function () {};
+              const mctx = vm.createContext({ window: win, document: { createElement: mkNode }, console: quiet });
+              let cv;
+              try { cv = vm.runInContext(code, mctx, { timeout: 1000 }); } catch (err) { cv = null; }
+              if (cv && typeof cv.then === 'function') cv = await cv.then(x => x, () => null);
+              collapsed = collapseCompletion(cv);
+            }
+            if (cb) cb(collapsed === null || collapsed === undefined ? {} : collapsed);
+          };
+        },
+      };
+      const ctx = vm.createContext(sandbox);
+      // …and the codec is exposed under the names the shipped code calls, exactly as sw.js's
+      // jsCode does it: var __acEnc = ${__acEncVal.toString()}; var __acDec = ${…};
+      if (!opts.noCodec) vm.runInContext(encSrc + '\n' + decSrc + '\nvar __acEnc = __acEncVal; var __acDec = __acDecVal;\n', ctx);
+      const mk = vm.runInContext('(' + runnerSrc + ')', ctx);
+      let timer, syncErr = null;
+      const p = new Promise(res => {
+        try { mk(userFn, args)(v => { seen.qCalls++; if (seen.qCalls === 1) seen.first = v; res(v); }); }
+        catch (e) { syncErr = String((e && e.message) || e); res(undefined); }
+      });
+      return Promise.race([p, new Promise(res => { timer = setTimeout(() => res({ __hang: 1 }), 150); })]).then(out => {
+        clearTimeout(timer);
+        seen.hung = !!(out && out.__hang) && seen.qCalls === 0;
+        seen.threw = syncErr;
+        return { resolved: seen.first, seen };
+      });
+    };
+
+    Promise.resolve().then(async () => {
+      const decCtx = vm.createContext({});
+      vm.runInContext(decSrc + '\nvar __acDec = __acDecVal;\nglobalThis.__decode = function (x) { return __acDec(x); };\n', decCtx);
+      const decode = v => vm.runInContext('__decode', decCtx)(v);
+      const isErr = r => !!r && typeof r.error === 'string';
+      let r = await scenario('function(x,y){return [x*2,y]}', [21, 'ok'], {});
+      // (1) the value comes back from the injection
+      if (r.seen.hung || r.seen.threw) bad.push('scenario VALUE hung/threw: ' + JSON.stringify(r.seen));
+      else if (!r.resolved || isErr(r.resolved)) bad.push('scenario VALUE resolved=' + JSON.stringify(r.resolved));
+      else if (!deepEq(decode(r.resolved.result), [42, 'ok'])) bad.push('scenario VALUE decoded=' + JSON.stringify(decode(r.resolved.result)));
+      else if (r.seen.qCalls !== 1) bad.push('scenario VALUE resolved the call ' + r.seen.qCalls + ' times — a page answer must not be able to answer twice');
+      else {
+        if (r.seen.productPosts !== 0) bad.push('scenario VALUE: the product posted ' + r.seen.productPosts + ' message(s) to the page - the round trip through the page is back');
+        if (r.seen.productListeners !== 0) bad.push('scenario VALUE: the product installed ' + r.seen.productListeners + ' page message listener(s)');
+        if (r.seen.forms.join(',') !== 'install:funcExecLstnr,code') bad.push('scenario VALUE: runInPageCtx calls were ' + JSON.stringify(r.seen.forms) + ' (expected the no-oped installer, then ONE code injection)');
+        const body = r.seen.injections[0] || '';
+        if (!body) bad.push('scenario VALUE: no injection body was captured');
+        else {
+          if (/window\.postMessage\s*\(/.test(body)) bad.push('the injection body posts to the page (' + body.slice(0, 60) + '…)');
+          if (/addEventListener/.test(body)) bad.push('the injection body installs a page listener');
+          if (/funcName/.test(body)) bad.push('the injection body still speaks the {funcName,args} protocol');
+        }
+        // (1b) a page hook cannot break or feed the call
+        const h = await scenario('function(){return 5}', [], { pageHooksThrow: true });
+        if (!h.resolved || isErr(h.resolved) || decode(h.resolved.result) !== 5) bad.push('a page hook on postMessage/addEventListener broke the call: ' + JSON.stringify(h.resolved));
+      }
+      // (2) a function returning undefined ANSWERS; it is not "no answer"
+      r = await scenario('function(){}', [], {});
+      if (!r.resolved || isErr(r.resolved)) bad.push('a function returning undefined must resolve, not error: ' + JSON.stringify(r.resolved));
+      else if (!('result' in r.resolved)) bad.push('a function returning undefined delivered no result slot: ' + JSON.stringify(r.resolved));
+      else if (decode(r.resolved.result) !== undefined) bad.push('a function returning undefined decoded to ' + String(decode(r.resolved.result)));
+      else if (r.resolved.result === null || r.resolved.result === undefined) bad.push('undefined travelled as a collapse, not as the codec tag: ' + JSON.stringify(r.resolved));
+      // (3) the collapsed completion is the ONLY representation of "no answer"
+      const c3 = await scenario('function(){return 1}', [], { completionOverride: null });
+      if (!isErr(c3.resolved) || !/no answer from the page context \(injection\)/.test(c3.resolved.error)) bad.push('a collapsed (null) completion must read as the injection no-answer, got ' + JSON.stringify(c3.resolved));
+      else if ('result' in c3.resolved) bad.push('the no-answer path also delivered a result slot');
+      // (4)(5)(6) a throw is never a missing answer
+      for (const th of [
+        ['a sync throw', 'function(){throw new Error("AC-SYNC-7")}'],
+        ['an async throw', 'async function(){throw new Error("AC-ASYNC-7")}'],
+        ['a rejected promise', 'function(){return Promise.reject(new Error("AC-REJ-7"))}'],
+      ]) {
+        const t = await scenario(th[1], [], {});
+        const msg = t.resolved && t.resolved.error;
+        const marker = th[1].match(/AC-[A-Z]+-7/)[0];
+        if (typeof msg !== 'string') bad.push(th[0] + ' produced no error: ' + JSON.stringify(t.resolved));
+        else if (msg.indexOf(marker) < 0) bad.push(th[0] + ' lost the thrown message ("' + marker + '"), got "' + msg + '"');
+        else if (/no answer/.test(msg)) bad.push(th[0] + ' was reported as "' + msg + '" — a throw must never read as a missing answer');
+        else if (msg.indexOf('runInPageCtx: ') !== 0) bad.push(th[0] + ' error is not attributed to runInPageCtx: "' + msg + '"');
+      }
+      // (7) a non-function source reports the documented message
+      r = await scenario('42', [], {});
+      if (!isErr(r.resolved) || r.resolved.error.indexOf('the function source is not a function') < 0) bad.push('a non-function source did not produce the documented message: ' + JSON.stringify(r.resolved));
+      r = await scenario(42, [], {});
+      if (!isErr(r.resolved) || /no answer/.test(r.resolved.error)) bad.push('a non-string source did not fail cleanly: ' + JSON.stringify(r.resolved));
+      // (8) the codec guard fails loudly when the codec is missing in that world
+      r = await scenario('function(){return 7}', [], { noCodec: true });
+      if (!isErr(r.resolved) || r.resolved.error.indexOf('the user-script codec is unavailable in this world') < 0) bad.push('a missing codec did not fail loudly: ' + JSON.stringify(r.resolved));
+      // (9) a circular result is reported, not swallowed
+      r = await scenario('function(){var o={};o.self=o;return o}', [], {});
+      if (!isErr(r.resolved) || r.resolved.error.indexOf('the result is not serializable: circular value') < 0) bad.push('a circular result was not reported as such: ' + JSON.stringify(r.resolved));
+      // (10) a DOM node arrives as {} — silently (reviewer fact)
+      r = await scenario('function(){return document.createElement("a")}', [], {});
+      if (!r.resolved || isErr(r.resolved)) bad.push('a DOM node result raised an error: ' + JSON.stringify(r.resolved));
+      else if (!deepEq(decode(r.resolved.result), {})) bad.push('a DOM node must arrive as {} (own enumerable props only), got ' + JSON.stringify(decode(r.resolved.result)));
+      // (11) a function/Symbol arrives as undefined — silently (reviewer fact)
+      for (const src of ['function(){return function(){}}', 'function(){return Symbol("s")}']) {
+        const t = await scenario(src, [], {});
+        if (!t.resolved || isErr(t.resolved)) bad.push('a non-serialisable result (' + src + ') raised an error: ' + JSON.stringify(t.resolved));
+        else if (decode(t.resolved.result) !== undefined) bad.push('a function/Symbol result must arrive as undefined, got ' + JSON.stringify(decode(t.resolved.result)));
+      }
+      // (12) args travel through the codec, undefined included
+      r = await scenario('function(a,b){return [a===undefined,b]}', [undefined, 4], {});
+      if (!r.resolved || isErr(r.resolved)) bad.push('a call with an undefined argument errored: ' + JSON.stringify(r.resolved));
+      else if (!deepEq(decode(r.resolved.result), [true, 4])) bad.push('args did not survive the codec: ' + JSON.stringify(decode(r.resolved.result)));
+      // (13) the shipped no-answer tail: null is "no answer", a delivered error rethrows, a
+      //      delivered undefined result is a real answer
+      const tail = vm.runInNewContext('(async function (c) {' + tailSrc + '})');
+      const asRejection = pr => pr.then(() => null, e => String((e && e.message) || e));
+      const t1 = await asRejection(tail(null));
+      if (!/no answer from the page context \(timeout\)/.test(t1 || '')) bad.push('the tail does not report a missing answer as a timeout, got ' + JSON.stringify(t1));
+      const t2 = await asRejection(tail({ error: 'X-7' }));
+      if (t2 !== 'X-7') bad.push('the tail must rethrow the delivered error, got ' + JSON.stringify(t2));
+      if (await tail({ result: 42 }) !== 42) bad.push('the tail lost a delivered result');
+      if (await tail({ result: undefined }) !== undefined) bad.push('the tail turned a delivered undefined result into something else');
+      finish();
+    }).catch(e => { bad.push('the in-process run threw: ' + ((e && e.stack) || e)); finish(); });
+  }
+}
+
+// ---------- B70. V7 behavioural: only a real toggle-off report may latch (2026-12-28) ----------
+// Extracted and RUN, not grepped: sw.js __acUsToggleOffMsg and file42's
+// __acUsToggleOff/__acUsNoteFail/__acUsBlocked/__acUsNoteOk. Pins: a
+// configureWorld rejection never latches; a genuine toggle-off text needs TWO in
+// a row; a success clears the counter; and a latch expires after the TTL so a
+// retry is possible (the pre-fix bug was a permanent latch set by a loose regex).
+{
+  const bad = [];
+  const sw = fs.readFileSync(path.join(MV3, 'sw.js'), 'utf8');
+  // The comment above the latch NAMES __acExecUsFailStreak / __acExecUsFailTtlMs, so
+  // these presence tests must run on comment-free code or they can never go red.
+  const swC = acStripComments(sw);
+  const f42 = fs.readFileSync(path.join(MV3, 'file42.js'), 'utf8');
+  const swIdx = swC.indexOf('function __acUsToggleOffMsg');
+  if (swIdx < 0) bad.push('sw.js: __acUsToggleOffMsg is gone');
+  if (!/if \(\+\+__acExecUsFailStreak\[/.test(swC)) bad.push('sw.js: the two-strikes streak is no longer per-context (no ++__acExecUsFailStreak[ck])');
+  if (!/__acExecUsFailStreak\s*=\s*\{\}/.test(swC)) bad.push('sw.js: the streak map reset (= {}) is gone');
+  if (!/__acExecUsFailTtlMs/.test(swC)) bad.push('sw.js: the latch has no TTL');
+  const f42Region = acSlice(f42, 'const __AC_US_LATCH_MS=', 'Object.defineProperty(window,"FN"');
+  if (!f42Region) bad.push('file42.js: the V7 latch block could not be located');
+  else if (!/__acUsNoteFail|__acUsBlocked|__acUsNoteOk/.test(f42Region)) bad.push('file42.js: the latch helpers are gone');
+  if (!/window\.__acUsBad\+\+|__acUsBad\s*=\s*\(window\.__acUsBad\|\|0\)\+1/.test(f42Region || '')) {
+    bad.push('file42.js: no two-strikes counter in __acUsNoteFail');
+  }
+  if (bad.length === 0) {
+    try {
+      const swBody = acBraceBlock(swC, swIdx);
+      const mkSw = new Function('return ' + '(' + 'function(m){' + swBody + '}' + ')');
+      const swMatcher = mkSw();
+      const ctx = { window: {}, console: { warn: () => {}, log: () => {}, error: () => {} } };
+      const mkF42 = new Function('window', 'console', 'Date',
+        f42Region + '\nreturn {__acUsToggleOff, __acUsNoteFail, __acUsBlocked, __acUsNoteOk, LATCH_MS: __AC_US_LATCH_MS};');
+      // Controllable clock: the latch is a timestamp test, so with the real Date the
+      // "expiry" case can only be faked by moving __acUsOkAt, which scales away any
+      // change to __AC_US_LATCH_MS (a permanent latch passed that test). Injecting the
+      // clock lets the test advance by exactly LATCH_MS − 1 and then + 1.
+      let now = 1700000000000;
+      const clock = { now: () => now };
+      const api = mkF42(ctx.window, ctx.console, clock);
+      if (!(Number.isFinite(api.LATCH_MS) && api.LATCH_MS >= 1000 && api.LATCH_MS <= 60000)) {
+        bad.push('__AC_US_LATCH_MS is ' + api.LATCH_MS + ' — a gate outside 1 s…60 s is either useless or effectively permanent (the pre-fix bug)');
+      }
+
+      // ---- the REAL browser wording, captured live 2026-12-29 (Chrome Dev
+      // 162.0.8222.0, "Allow user scripts" turned OFF with
+      // chrome.developerPrivate.updateExtensionConfiguration({extensionId,
+      // userScriptsAccess:false})): chrome.userScripts.execute rejects with
+      //     "'userScripts.execute' is not available in this context."
+      // V7.1 (2026-12-29, supervisor decision): this string IS accepted as proof
+      // the toggle is off — as an EXACT literal in BOTH matchers (sw.js
+      // __acUsToggleOffMsg, file42 __acUsToggleOff). Pinned as a behavioural
+      // assertion with teeth: the acceptance must stay EXACT. Chrome reuses the
+      // phrase "is not available in this context" for contexts where user scripts
+      // cannot run even with the toggle ON, so a loose regex (includes/test) would
+      // let unrelated wording latch the fail-fast. If a later change loosens the
+      // compare, the NEAR list below goes non-false and this check FAILS.
+      const REAL = "'userScripts.execute' is not available in this context.";
+      // Wording a loose "not available in this context" matcher would swallow but
+      // the toggle-off proof must not: none may classify as toggle-off.
+      const NEAR = [
+        "'userScripts.execute' is not available in this context for chrome:// pages.",
+        'is not available in this context',
+        'userScripts.execute is not available',
+        'chrome.userScripts.execute is not available in this context on chrome-extension pages',
+      ];
+      const wordBad = [];
+      if (swMatcher(REAL) !== true) wordBad.push('sw.js __acUsToggleOffMsg rejects the real Chrome wording (' + swMatcher(REAL) + ')');
+      if (api.__acUsToggleOff(REAL) !== true) wordBad.push('file42 __acUsToggleOff rejects the real Chrome wording (' + api.__acUsToggleOff(REAL) + ')');
+      for (const s of NEAR) {
+        if (swMatcher(s) !== false) wordBad.push('sw matcher ACCEPTS near-miss wording (unanchored compare): ' + JSON.stringify(s));
+        if (api.__acUsToggleOff(s) !== false) wordBad.push('file42 matcher ACCEPTS near-miss wording (unanchored compare): ' + JSON.stringify(s));
+      }
+      // The acceptance must be a literal === compare in the shipped code, not a
+      // regex that merely matches today (comment-blind so the explanatory prose,
+      // which quotes the same sentence, cannot satisfy this).
+      if (!/s\s*===\s*"'userScripts\.execute' is not available in this context\."/.test(swC)) {
+        wordBad.push('sw.js: the real-wording rule is not an exact === literal compare');
+      }
+      if (!/s\s*===\s*"'userScripts\.execute' is not available in this context\."/.test(acStripComments(f42))) {
+        wordBad.push('file42.js: the real-wording rule is not an exact === literal compare');
+      }
+      check('V7.1 matcher wording discipline: exact real-Chrome string accepted, near-miss "not available in this context" wording rejected (2026-12-29)',
+        wordBad.length === 0, wordBad.length ? wordBad.join('; ') :
+        'both matchers: REAL=true, ' + NEAR.length + ' near-miss wordings=false, exact-literal compare in both files');
+      note('V7 live wording', 'the latch markers ("userScripts reported disabled twice", ' +
+        '"userScripts toggle confirmed off (2x)") are REACHABLE with this Chrome wording since V7.1; ' +
+        'verified live by Test/cdp_v7_toggle_test.js (it prints the captured string, both matcher ' +
+        'verdicts and the markers); Test/LIVE-BASELINE.md §9 carries the verbatim log lines');
+
+      // ---- what the matcher DOES accept, and what must never latch ----------
+      // The configureWorld entries below are chosen so they WOULD satisfy the generic
+      // "user scripts + not granted/permission" rule: they are rejected only by the
+      // configureWorld exclusion. (An earlier version used texts no rule matched, so
+      // deleting the exclusion — the pre-fix bug — did not fail anything.)
+      const never = [
+        'Error: Cannot assign to read only property of world: configureWorld failed',
+        'TypeError: worldProperties not allowed',
+        'chrome.userScripts.configureWorld: world property rejected',
+        'chrome.userScripts.configureWorld: user scripts permission has not been granted',
+        'worldProperties rejected: user scripts not enabled',
+        'configureWorld: user scripts access denied',
+        '', null, undefined, 0,
+      ];
+      for (const s of never) {
+        if (swMatcher(s) !== false) bad.push('sw matcher latched on a configureWorld/empty text: ' + JSON.stringify(s));
+        if (api.__acUsToggleOff(s) !== false) bad.push('file42 matcher latched on a configureWorld/empty text: ' + JSON.stringify(s));
+      }
+      const off = [
+        "User scripts for extension are not enabled — enable 'Allow user scripts' on chrome://extensions",
+        'chrome.userScripts: permission has not been granted',
+        'User scripts access denied',
+      ];
+      for (const s of off) {
+        if (swMatcher(s) !== true) bad.push('sw matcher rejected a genuine toggle-off text: ' + JSON.stringify(s));
+        if (api.__acUsToggleOff(s) !== true) bad.push('file42 matcher rejected a genuine toggle-off text: ' + JSON.stringify(s));
+      }
+      // ---- file42 latch: two in a row, cleared by success, expires by TTL ----
+      api.__acUsNoteFail(off[0]);                      // one is not enough
+      if (api.__acUsBlocked() === true) bad.push('a single report latched the page-side gate');
+      api.__acUsNoteFail('some unrelated script error'); // breaks the streak
+      api.__acUsNoteFail(off[0]);
+      if (api.__acUsBlocked() === true) bad.push('a broken streak still latched');
+      api.__acUsNoteFail(off[0]); api.__acUsNoteFail(off[1]);   // two in a row
+      if (api.__acUsBlocked() !== true) bad.push('two genuine toggle-off reports did not latch');
+      api.__acUsNoteOk();
+      if (api.__acUsBlocked() !== false) bad.push('a success did not clear the latch');
+      api.__acUsNoteFail(off[0]); api.__acUsNoteFail(off[1]);
+      if (api.__acUsBlocked() !== true) bad.push('re-latch after success failed');
+      // The latch must expire: advance the clock to LATCH_MS − 1 (still gated) and one
+      // ms past it (retry allowed).
+      if (api.LATCH_MS > 0) {
+        now += api.LATCH_MS - 1;
+        if (api.__acUsBlocked() !== true) bad.push('the gate released ' + (api.LATCH_MS - 1) + 'ms after latching — earlier than __AC_US_LATCH_MS');
+        now += 1;
+        if (api.__acUsBlocked() !== false) bad.push('the latch outlived __AC_US_LATCH_MS — a retry is impossible (the pre-fix bug)');
+      }
+    } catch (e) { bad.push('running the extracted matchers threw: ' + (e && e.message)); }
+  }
+  check('V7 userScripts latch behaviour: configureWorld never latches, two real reports do, success clears, TTL expires (2026-12-28)',
+    bad.length === 0, bad.length ? bad.join('; ') : 'extracted from sw.js + file42.js and driven in-process');
+}
+
+// ---------- B71. V7.1 per-context strike keying (2026-12-29) ----------
+// The V7.1 decision widens the matcher, which widens what the matcher accepts: Chrome
+// emits "'userScripts.execute' is not available in this context." on pages where
+// user scripts simply cannot run WITH THE TOGGLE ON. The defence is that strikes
+// are keyed "tabId:frameId" and TWO strikes from the SAME context are required —
+// one report from tab A plus one from tab B must never fast-fail anything. Grep
+// cannot show that; this check extracts the strike block from sw.js and RUNS it
+// in-process against a fake console, exactly the way the B70 latch test does.
+// A regression to a global counter (or dropping frameId from the key) latches the
+// cross-context scenario and goes RED here.
+{
+  const bad = [];
+  const sw = fs.readFileSync(path.join(MV3, 'sw.js'), 'utf8');
+  const swC = acStripComments(sw);
+  const swIdx = swC.indexOf('function __acUsToggleOffMsg');
+  const anchor = 'if (__acUsToggleOffMsg(m))';
+  const aIdx = swC.indexOf(anchor);
+  if (swIdx < 0) bad.push('sw.js: __acUsToggleOffMsg is gone');
+  else if (aIdx < 0) bad.push('sw.js: the strike block "' + anchor + '" is gone — the latch no longer runs the matcher before counting');
+  else {
+    const blockBody = acBraceBlock(swC, aIdx);
+    if (!blockBody) bad.push('sw.js: the strike block braces never balance');
+    else {
+      if (!/__acExecUsFailStreak\[/.test(blockBody)) bad.push('the strike block no longer indexes __acExecUsFailStreak per context');
+      if (!/tabId/.test(blockBody) || !/frameId/.test(blockBody)) bad.push('the strike key no longer combines BOTH tabId and frameId');
+      try {
+        const swBody = acBraceBlock(swC, swIdx);
+        const swMatcher = new Function('return (function(m){' + swBody + '})')();
+        const mkStreak = new Function('__acUsToggleOffMsg', 'console', 'Date',
+          'let __acExecUsFailed = false, __acExecUsFailStreak = {}, __acExecUsFailedAt = 0; const __acExecUsFailTtlMs = 60000;' +
+          'return function (m, tabId, frameId) {' + anchor + ' {' + blockBody + '}' +
+          ' return { failed: __acExecUsFailed, at: __acExecUsFailedAt, streak: Object.assign({}, __acExecUsFailStreak) }; };');
+        const REAL = "'userScripts.execute' is not available in this context.";
+        const LATCH_LINE = '[AC-MV3] userScripts reported disabled twice — execUserFunc fails fast for 60000ms: ' + REAL;
+        let now = 1700000000000;
+        const inst = () => {
+          const warns = [];
+          return {
+            warns,
+            f: mkStreak(swMatcher, { warn: (...a) => warns.push(a.join(' ')), log: () => {}, error: () => {} }, { now: () => now }),
+          };
+        };
+        // (1) two strikes from the SAME context latch, with the exact marker text.
+        const s1 = inst();
+        if (s1.f(REAL, 5, 0).failed !== false) bad.push('one strike from one context already latched');
+        const r2 = s1.f(REAL, 5, 0);
+        if (r2.failed !== true) bad.push('two strikes from the SAME tabId:frameId did not latch');
+        if (r2.streak && Object.keys(r2.streak).length !== 0) bad.push('the latch did not consume the streak evidence (map not reset)');
+        if (!s1.warns.includes(LATCH_LINE)) bad.push('the latch marker is not the pinned line — got ' + JSON.stringify(s1.warns.join(' | ')));
+        // (2) one strike from tab A + one from tab B must NOT latch; the second
+        //     strike then completes only its own context's streak.
+        const s2 = inst();
+        s2.f(REAL, 7, 0);
+        if (s2.f(REAL, 8, 0).failed !== false) bad.push('one strike from tab 7 + one from tab 8 latched — the counter is GLOBAL, not per-context');
+        if (s2.f(REAL, 8, 0).failed !== true) bad.push('two strikes from tab 8 did not latch after the cross-tab strike');
+        // (3) same tab, different frames, must NOT complete each other's streak.
+        const s3 = inst();
+        s3.f(REAL, 9, 0);
+        if (s3.f(REAL, 9, 1).failed !== false) bad.push('frameId is not part of the key — strikes from two frames of one tab latched');
+        // (4) a plain error (not toggle-off wording) never counts as a strike.
+        const OTHER = 'TypeError: cannot read properties of undefined (reading "execute")';
+        const s4 = inst();
+        s4.f(OTHER, 5, 0);
+        if (s4.f(OTHER, 5, 0).failed !== false) bad.push('two non-toggle-off rejections latched the SW gate');
+      } catch (e) { bad.push('running the extracted strike block threw: ' + (e && e.message)); }
+      // Success must be able to disprove the whole thing: the .then() path clears
+      // the flag AND the map (comment-blind).
+      if (!/__acExecUsFailed\s*=\s*false\s*;\s*__acExecUsFailStreak\s*=\s*\{\}/.test(swC)) {
+        bad.push('sw.js: no success path that clears BOTH __acExecUsFailed and the strike map (a stale strike would survive one successful execute)');
+      }
+    }
+  }
+  check('V7.1 per-context strike keying: two strikes from one tabId:frameId latch, one from tab A plus one from tab B do not, frames do not cross, plain errors never count (2026-12-29)',
+    bad.length === 0, bad.length ? bad.join('; ') : 'strike block extracted from sw.js and driven in-process (4 scenarios)');
+}
+
+// ---------- B72. LIVE-BASELINE's CURRENT byte claims are checked, not trusted (2026-12-31) ----------
+// Same family as B57/B58 (doc claims about the build vs. the build itself). Test/LIVE-BASELINE.md
+// quotes sha256/size for the bytes a measurement was taken on. When those sentences say CURRENT and
+// the tree moves underneath them, the doc silently starts describing bytes nobody runs — which is
+// exactly what happened on 2026-12-31: the banner in §14 named `8D816715…`/10833 as the current
+// working tree, a comment-only edit to file43.js landed, and only a human re-audit noticed. Here the
+// CURRENT block is parsed out of the document and compared with mv3-build/, so the doc cannot drift.
+// Hashes that are deliberately historical (the pre-closure `4D802DEB…`, the retired `8D816715…`) live
+// outside a CURRENT-marked block and are exempt by design — they are allowed to disagree with the
+// tree, that is what makes them history. A block labelled CURRENT that loses its file43.js/file70.js
+// claim is a FAIL too: a guard that stopped reading anything must not read as a pass.
+// Skipped under Test/ac_pin_mutation_test.js (AC_MUT_MV3): that tool runs this harness against a
+// MUTATED copy of mv3-build/ and forbids any FAIL outside the pin under test, so a doc byte-claim
+// check would report collateral damage on every case that touches file43/file70. The check exists to
+// catch doc drift against the REAL tree, so that is the only tree it compares with.
+{
+  const mutated = !!process.env.AC_MUT_MV3;
+  const bad = [];
+  const DOC = path.join(__dirname, 'LIVE-BASELINE.md');
+  if (!fs.existsSync(DOC)) bad.push('Test/LIVE-BASELINE.md is gone — the case that checks its byte claims has nothing to check');
+  else {
+    const lines = fs.readFileSync(DOC, 'utf8').split(/\r?\n/);
+    const shaOf = p => require('crypto').createHash('sha256').update(fs.readFileSync(p)).digest('hex').toUpperCase();
+    const CLAIM = /`?(?:mv3-build\/)?([\w.-]+\.js)`?\s+sha256\s+`([0-9A-F]{64})`[,\s]+(\d+)\s+bytes/g;
+    let currentClaims = 0;
+    for (let i = 0; i < lines.length; i++) {
+      if (!/\bCURRENT\b/.test(lines[i])) continue;                  // only a block that CLAIMS to be current
+      const block = [];
+      for (let j = i; j < lines.length && (j === i || /^\s*>/.test(lines[j])); j++) block.push(lines[j].replace(/^\s*>\s?/, ''));
+      const text = block.join(' ');
+      let m;
+      CLAIM.lastIndex = 0;
+      while ((m = CLAIM.exec(text)) !== null) {
+        const [, file, want, wantLen] = m;
+        currentClaims++;
+        const p = path.join(MV3, file);
+        if (!fs.existsSync(p)) { bad.push('LIVE-BASELINE marks ' + file + ' sha256=' + want.slice(0, 16) + '… as CURRENT but mv3-build/' + file + ' does not exist'); continue; }
+        const buf = fs.readFileSync(p);
+        const have = shaOf(p);
+        if (have !== want) bad.push('LIVE-BASELINE: ' + file + ' is claimed as CURRENT with sha256=' + want.slice(0, 24) + '… but mv3-build/ has ' + have.slice(0, 24) +
+          '… (line ' + (i + 1) + ') — either the doc is stale or the tree moved: update the CURRENT sentence in the same change, and move the retired hash into a dated historical sentence');
+        if (String(buf.length) !== String(wantLen)) bad.push('LIVE-BASELINE: ' + file + ' is claimed as CURRENT at ' + wantLen + ' bytes but mv3-build/ has ' + buf.length + ' (line ' + (i + 1) + ')');
+      }
+    }
+    ['file43.js', 'file70.js'].forEach(f => {
+      if (!currentClaims) bad.push('LIVE-BASELINE has no CURRENT-marked sha256 claim at all — the ' + f + ' guard is blind, restore the CURRENT sentence naming the bytes §19 was measured against');
+    });
+    if (currentClaims && currentClaims < 2) bad.push('LIVE-BASELINE: only ' + currentClaims + ' CURRENT sha256 claim(s) parsed, expected the pair (file43.js + file70.js) — the block was edited down to blindness');
+  }
+  if (mutated) note('B72 skipped under AC_MUT_MV3 (mutated copy) — LIVE-BASELINE byte claims describe the real tree',
+    'the doc-vs-tree comparison runs only in a normal harness run, so it never reports collateral damage in the mutation proof');
+  else check('LIVE-BASELINE CURRENT byte claims match mv3-build/ (2026-12-31) — historical hashes exempt, a stale "current" is a FAIL',
+    bad.length === 0, bad.length ? bad.join('; ') : 'CURRENT block(s) parsed from Test/LIVE-BASELINE.md and compared with the tree');
+}
+
+// ---------- B73. advOpts.noJsApi: with "Disable page scripting (JS API)" ON, file42 touches the page NOTHING (2026-12-31, live run) ----------
+// WHY THIS PIN WAS REWRITTEN. The 2026-12-31 LIVE run (Chrome Dev 162.0.8222.0, the extension
+// loaded from this repo's mv3-build/, values read in the ISOLATED content-script world —
+// Runtime.executionContextCreated reports the world "AutoControl: Keyboard shortcuts, Mouse
+// gestures", origin chrome-extension://lkaihdpfpifdlgoapbfocpmekbokmcfd) measured:
+//     option OFF: window.FN="function",  window.runInPageCtx="function",
+//                 document.__acF42="boolean", document.__acF42I="number", document.__acF42T="number"
+//     option ON : window.FN="undefined", window.runInPageCtx="undefined",
+//                 document.__acF42="boolean", document.__acF42I="number", document.__acF42T="number"
+// So with the option ON the script STILL wrote page globals and STILL armed its heartbeat interval,
+// while the old B73 was GREEN: it grepped for the __acF42Boot wrapper, counted listeners and READ
+// document.__acF42 — and the whole top level of file42 (the re-injection guard and its heartbeat)
+// ran BEFORE the gate, which only wrapped __acF42Boot(). Two consequences: the documented "installs
+// nothing" was false, and there is a FUNCTIONAL bug — the guard said "already booted", so turning
+// the option back OFF without a tab reload could never install the bridge in that document.
+//
+// WHAT RUNS HERE (not grepped): the SHIPPED file42 bytes, loaded into a fresh vm context per world
+// (the B73 pattern of 2026-12-31), and the counters of that world:
+//   window   — every addEventListener call and every OWN property (a real boot installs FN +
+//              runInPageCtx, so "no own properties" is what "no page bridge" means);
+//   document — a Proxy: every property ASSIGNMENT is recorded as it happens. Reading the final
+//              value is exactly what hid the defect, so an ON run must have ZERO recorded writes,
+//              __acF42 / __acF42I / __acF42T included; addEventListener / createElement /
+//              head.appendChild are counted too;
+//   chrome   — runtime.onMessage.addListener, storage.local.get (which key), storage.onChanged.addListener;
+//   timers   — setInterval calls (an ON run must arm nothing).
+// The claims are split into GROUPS so the mutation proof below can say WHICH property died:
+//   pageTouch  ON installs nothing at all; OFF (negative control) installs ALL FIVE — window.FN,
+//              window.runInPageCtx, document.__acF42, document.__acF42I, document.__acF42T — and
+//              arms exactly one heartbeat timer. Plus re-injection parity (an ON run must leave
+//              the document claimable: the next injection in the SAME document installs), a live
+//              holder still blocks a duplicate boot, a 30s-dead holder is taken over, and the
+//              heartbeat callback refreshes document.__acF42T;
+//   failOpen   the file23.html SANDBOX world (chrome stubbed to runtime+tabs, NO storage) and a
+//              storage.get that THROWS both fail open; __acF42Boot must stay a hoisted FUNCTION
+//              DECLARATION (the synchronous catch calls it before its source position);
+//   bootGuard  source-only: the guard and the heartbeat are the FIRST statements inside
+//              __acF42Boot() and the install follows them — checked on code with comments blanked
+//              and whitespace squeezed, because the prose quotes the very code;
+//   readGate   source-only: exactly ONE chrome.storage.local.get, it reads "advOpts", and it sits
+//              OUTSIDE __acF42Boot() — it is the only thing that decides whether to boot at all.
+// TEETH: every mutation below is applied to an IN-MEMORY copy of the shipped bytes and this pin is
+// run again; the mutated copy must compile and must turn RED exactly the group(s) that document the
+// property. Two of them are visible to two groups BY CONSTRUCTION and say so: moving the guard back
+// to the top level kills the placement pin and the page-touch parity together, and un-hoisting
+// __acF42Boot kills everything that boots. The shipped file is re-read and re-hashed afterwards —
+// the proof never writes to mv3-build (AGENTS.md: that folder is the shipped artifact).
+{
+  const F42 = path.join(MV3, 'file42.js');
+  const GROUPS = ['bootGuard', 'readGate', 'pageTouch', 'failOpen'];
+  const SHA = (s) => require('crypto').createHash('sha256').update(s).digest('hex').toUpperCase();
+  const cnt = (h, n) => h.split(n).length - 1;
+  const dense = (s) => acStripComments(s).replace(/\s+/g, '');
+  const GUARD = 'if(!document.__acF42||2E4<Date.now()-(document.__acF42T||0)){document.__acF42=!0;document.__acF42T=Date.now();';
+  const HEART = 'try{clearInterval(document.__acF42I);document.__acF42I=setInterval(function(){document.__acF42T=Date.now()},1E4)}catch(e){}';
+  const ANCHOR_AFTER_READ = '}catch(e){__acF42Boot()}try{chrome.storage.onChanged';
+  const CATCH_TAIL = '}catch(e){__acF42Boot()}';
+  const ON_TRY = 'try{chrome.storage.onChanged';
+  // inject ONE statement between the advOpts read and the storage.onChanged listener — every
+  // "the ON state must not do X" mutation uses this, so it lands in the shipped top-level try block
+  const injectAfterRead = (code) => [ANCHOR_AFTER_READ, CATCH_TAIL + code + ON_TRY];
+  const QUIET = { log() {}, warn() {}, error() {}, info() {}, debug() {} };
+
+  const makeStubs = (seed) => {
+    const box = { rec: null };
+    const docTarget = Object.assign({
+      head: { appendChild() { box.rec.appended++; }, removeChild() {} },
+      documentElement: { style: {} },
+      addEventListener(t) { box.rec.docAdds.push(String(t)); },
+      createElement(t) { box.rec.created.push(String(t)); return { textContent: '', setAttribute() {}, remove() {}, style: {} }; },
+    }, seed || {});
+    const doc = new Proxy(docTarget, {
+      set(t, k, v) { box.rec.docWrites.push(String(k)); t[k] = v; return true; },
+      deleteProperty(t, k) { box.rec.docWrites.push('delete ' + String(k)); delete t[k]; return true; },
+    });
+    const win = { addEventListener(t) { box.rec.winAdds.push(String(t)); } };
+    return { box, docTarget, doc, win };
+  };
+
+  // mode: 'page' = content script (runtime.onMessage + storage), 'sandbox' = file23.html (chrome
+  // stubbed to runtime+tabs only, NO storage API), 'throwGet' = storage.local.get throws.
+  const runWorld = (src, st, mode, adv) => {
+    const rec = { threw: null, winAdds: [], docAdds: [], created: [], appended: 0, docWrites: [], timers: [], getSaw: [], chromeCalls: [], rtMsg: 0 };
+    st.box.rec = rec;
+    const chrome = { runtime: { id: 'lkaihdpfpifdlgoapbfocpmekbokmcfd', sendMessage() {}, lastError: null }, tabs: {} };
+    if (mode !== 'sandbox') chrome.runtime.onMessage = { addListener() { rec.rtMsg++; } };
+    if (mode !== 'sandbox') {
+      const throwing = mode === 'throwGet';
+      chrome.storage = {
+        local: { get(k, cb) { rec.getSaw.push(String(k)); rec.chromeCalls.push('get'); if (throwing) throw new Error('storage unavailable'); cb && cb({ advOpts: adv }); } },
+        onChanged: { addListener() { rec.chromeCalls.push('onChanged'); } },
+      };
+    }
+    const ctx = vm.createContext({
+      window: st.win, document: st.doc, chrome, console: QUIET,
+      location: { href: 'https://example.org/', search: '', pathname: '/', ancestorOrigins: [] },
+      setInterval(fn, ms) { rec.timers.push({ fn, ms }); return rec.timers.length; },
+      clearInterval() {}, setTimeout() { return 0; }, clearTimeout() {},
+    });
+    try { vm.runInContext(src, ctx, { filename: 'B73-file42-' + mode }); }
+    catch (e) { rec.threw = String((e && e.message) || e); }
+    return rec;
+  };
+  const windowGlobals = (win) => Object.keys(win).filter((k) => k !== 'addEventListener');
+
+  const assess = (src) => {
+    const g = { bootGuard: [], readGate: [], pageTouch: [], failOpen: [] };
+    const d = dense(src);
+
+    const readAt = d.indexOf('chrome.storage.local.get(');
+    const bootAt = d.indexOf('function__acF42Boot(){');
+
+    // ---- bootGuard (source only): guard + heartbeat are the first thing inside the named boot ----
+    // The marker is FORM-AGNOSTIC on purpose ("__acF42Boot(){" or "__acF42Boot=function(){"): which
+    // form it is, belongs to failOpen (the hoisted declaration is what the synchronous catch needs).
+    const MARK = GUARD + HEART + 'window.FN||(()=>{';
+    const mk = d.indexOf(MARK);
+    if (cnt(d, MARK) !== 1) {
+      g.bootGuard.push('the re-injection guard and the heartbeat are not, in this order and immediately followed by the "window.FN||" install, ONE contiguous run — they are document writes, so a run that advOpts.noJsApi switched off must not perform them (measured live 2026-12-31)');
+    } else {
+      const head = d.slice(0, mk);
+      if (!/__acF42Boot\(\)\{$/.test(head) && !/__acF42Boot=function\(\)\{$/.test(head)) {
+        g.bootGuard.push('the guard + heartbeat run, but not as the FIRST statements of the __acF42Boot() body — the install must be behind them, and nothing above them may touch the page (measured live 2026-12-31)');
+      }
+      if (readAt >= 0 && mk < readAt) g.bootGuard.push('the guard + heartbeat run BEFORE the advOpts read — then the option cannot decide anything');
+    }
+
+    // ---- readGate (source only): the single advOpts read, outside the boot ----
+    const reads = cnt(d, 'chrome.storage.local.get(');
+    if (reads !== 1) g.readGate.push(reads + ' chrome.storage.local.get( call(s) — the option must REUSE the one advOpts read the "Log page scripts" switch already performs');
+    if (cnt(d, 'chrome.storage.local.get("advOpts"') !== 1) g.readGate.push('the single read is not the "advOpts" read');
+    if (bootAt >= 0 && readAt >= 0 && readAt > bootAt) g.readGate.push('the advOpts read sits INSIDE __acF42Boot() — then nothing outside decides whether to boot at all');
+
+    // ---- pageTouch: the option is ON → the page must not be touched at all ----
+    const st1 = makeStubs();
+    const on = runWorld(src, st1, 'page', { noJsApi: true });
+    if (on.threw) g.pageTouch.push('ON world: the shipped file42 threw while loading: ' + on.threw);
+    if (on.getSaw[0] !== 'advOpts') g.pageTouch.push('ON world: the decision was not taken from an advOpts storage read (saw ' + JSON.stringify(on.getSaw) + ')');
+    if (on.chromeCalls.indexOf('onChanged') < 0) g.pageTouch.push('ON world: the chrome-only storage.onChanged listener is gone — it touches no page object and stays outside the gate by design');
+    if (on.winAdds.length) g.pageTouch.push('ON world: window.addEventListener(' + JSON.stringify(on.winAdds) + ') — the page can still be bridged');
+    if (on.docAdds.length) g.pageTouch.push('ON world: document.addEventListener(' + JSON.stringify(on.docAdds) + ') — the page can still be bridged');
+    if (on.rtMsg) g.pageTouch.push('ON world: ' + on.rtMsg + ' chrome.runtime.onMessage listener(s) — the SW can still drive the page');
+    if (on.created.length) g.pageTouch.push('ON world: <' + on.created.join(',') + '> element(s) created by the content script');
+    if (on.appended) g.pageTouch.push('ON world: ' + on.appended + ' node(s) appended to document.head');
+    const wg = windowGlobals(st1.win);
+    if (wg.length) g.pageTouch.push('ON world: window global(s) installed: ' + JSON.stringify(wg) + ' — with the option on the bridge installs NOTHING');
+    if (st1.win.FN !== undefined || st1.win.runInPageCtx !== undefined) g.pageTouch.push('ON world: window.FN / window.runInPageCtx are defined although the option is on');
+    if (on.docWrites.length) g.pageTouch.push('ON world: document assignment(s) ' + JSON.stringify(on.docWrites) + ' — document.__acF42 / __acF42I / __acF42T must NEVER be assigned by a run that did not boot');
+    if (on.timers.length) g.pageTouch.push('ON world: setInterval was called ' + on.timers.length + ' time(s) — the __acF42T heartbeat must not run when the option is on');
+
+    // Re-injection parity (the FUNCTIONAL half of the live defect): an ON run must leave the
+    // document claimable, so the next injection — option back OFF, SAME document, no reload — installs.
+    const st2 = makeStubs();
+    runWorld(src, st2, 'page', { noJsApi: true });
+    const back = runWorld(src, st2, 'page', {});
+    if (back.threw) g.pageTouch.push('ON-then-OFF world: the shipped file42 threw while loading: ' + back.threw);
+    if (back.rtMsg !== 1) g.pageTouch.push('ON then OFF in the SAME document: ' + back.rtMsg + ' runtime.onMessage listener(s) — the ON run left document.__acF42 claimed, the guard answered "already booted" and the bridge can never install (live-measured 2026-12-31)');
+    if (typeof st2.win.FN !== 'function' || typeof st2.win.runInPageCtx !== 'function') g.pageTouch.push('ON then OFF in the SAME document: window.FN / window.runInPageCtx never installed');
+
+    // Negative control: a fresh document with the option OFF installs ALL FIVE + one heartbeat.
+    const st3 = makeStubs();
+    const off = runWorld(src, st3, 'page', {});
+    if (off.threw) g.pageTouch.push('OFF world: the shipped file42 threw while loading: ' + off.threw);
+    if (off.rtMsg !== 1) g.pageTouch.push('OFF world: expected exactly 1 chrome.runtime.onMessage listener, got ' + off.rtMsg + ' — the bridge is not installing even with the option off');
+    if (typeof st3.win.FN !== 'function') g.pageTouch.push('OFF world: window.FN is not a function');
+    if (typeof st3.win.runInPageCtx !== 'function') g.pageTouch.push('OFF world: window.runInPageCtx is not a function');
+    ['__acF42', '__acF42I', '__acF42T'].forEach((k) => {
+      if (!off.docWrites.includes(k)) g.pageTouch.push('OFF world: document.' + k + ' was never ASSIGNED (recorded ' + JSON.stringify(off.docWrites) + ') — the re-injection guard / heartbeat broke');
+    });
+    if (off.timers.length !== 1) g.pageTouch.push('OFF world: expected exactly 1 setInterval (the __acF42T heartbeat), got ' + off.timers.length);
+
+    // The guard keeps its own semantics in front of a REAL boot (B1 documents the rule).
+    const st4 = makeStubs({ __acF42: !0, __acF42T: Date.now() });
+    const dup = runWorld(src, st4, 'page', {});
+    if (dup.rtMsg !== 0 || typeof st4.win.FN !== 'undefined') g.pageTouch.push('a LIVE holder (fresh document.__acF42T) did not block the duplicate injection (' + dup.rtMsg + ' listener(s), window.FN is ' + typeof st4.win.FN + ') — two live listeners again');
+    const st5 = makeStubs({ __acF42: !0, __acF42T: Date.now() - 30000 });
+    const take = runWorld(src, st5, 'page', {});
+    if (take.rtMsg !== 1 || typeof st5.win.FN !== 'function') g.pageTouch.push('a DEAD holder (30s stale document.__acF42T) was not taken over (' + take.rtMsg + ' listener(s)) — delivery can never heal without a tab reload');
+    const st6 = makeStubs();
+    const hb = runWorld(src, st6, 'page', {});
+    if (hb.timers.length !== 1 || typeof hb.timers[0].fn !== 'function') g.pageTouch.push('the OFF world did not arm a heartbeat callback (timers ' + hb.timers.length + ')');
+    else {
+      st6.docTarget.__acF42T = 1;
+      try { hb.timers[0].fn(); } catch (e) { /* the shipped callback is wrapped in try/catch itself */ }
+      const t = st6.docTarget.__acF42T;
+      if (typeof t !== 'number' || t < Date.now() - 60000) g.pageTouch.push('the heartbeat callback did not refresh document.__acF42T (' + JSON.stringify(t) + ')');
+    }
+
+    // ---- failOpen: no storage API must mean "flag off" (the worker gate is the enforcement) ----
+    const st7 = makeStubs();
+    const sb = runWorld(src, st7, 'sandbox', {});
+    if (sb.threw) g.failOpen.push('sandbox world (chrome = runtime+tabs, NO storage): the storage read is not guarded — file42 threw: ' + sb.threw);
+    if (sb.winAdds.filter((t) => t === 'message').length < 1) g.failOpen.push('sandbox world: no fail-open window "message" listener — with no storage API the read must fail OPEN (flag off) or the file23.html bridge cannot work');
+    if (typeof st7.win.FN !== 'function') g.failOpen.push('sandbox world: window.FN missing — the offscreen/background bridge cannot work');
+    const st8 = makeStubs();
+    const th = runWorld(src, st8, 'throwGet', { noJsApi: true });
+    if (th.threw) g.failOpen.push('throwGet world: the failed read escaped the catch: ' + th.threw);
+    if (th.rtMsg !== 1) g.failOpen.push('throwGet world: a failed storage read must fail OPEN (install) — runtime.onMessage listeners: ' + th.rtMsg);
+    if (cnt(d, 'catch(e){__acF42Boot()}') !== 1) g.failOpen.push('the storage catch does not fail open — __acF42Boot() is missing from catch(e){…}');
+    if (cnt(d, 'function__acF42Boot(){') !== 1 || /var__acF42Boot|let__acF42Boot|const__acF42Boot|__acF42Boot=function/.test(d)) {
+      g.failOpen.push('__acF42Boot is not a top-level FUNCTION DECLARATION — the synchronous catch path calls it BEFORE its source position, so a var/let/const binding breaks every fail-open world');
+    }
+    return g;
+  };
+
+  const shipped = fs.readFileSync(F42, 'utf8');
+  const before = SHA(shipped);
+  const base = assess(shipped);
+  const failing = (r) => GROUPS.filter((k) => r[k].length);
+
+  // ---- the in-process mutation proof (reads mv3-build/file42.js, never writes to it) ----
+  const mBad = [];
+  const iBootRaw = shipped.indexOf('function __acF42Boot(){');
+  const iGuardRaw = shipped.indexOf(GUARD);
+  const iHeartRaw = shipped.indexOf(HEART);
+  const RAW_CHUNK = (iBootRaw >= 0 && iGuardRaw > iBootRaw && iHeartRaw > iGuardRaw) ? shipped.slice(iGuardRaw, iHeartRaw + HEART.length) : '';
+  const MUT = [
+    // THE shipped defect: the guard + heartbeat back at the top level, before the read. It is a MOVE
+    // (the guard must not stay in the boot either), so the tail loses the brace the top-level if used.
+    { name: 'guard-and-heartbeat-moved-back-to-top-level', expect: ['bootGuard', 'pageTouch'],
+      pairs: [[RAW_CHUNK, ''], injectAfterRead(RAW_CHUNK + '}'), ['})()}}', '})()}']] },
+    // one regression per remaining case, each visible to exactly its own group
+    { name: 'heartbeat-period-not-10s', expect: ['bootGuard'], pairs: [[HEART, HEART.replace('1E4', '2E4')]] },
+    { name: 'staleness-window-not-20s', expect: ['bootGuard'], pairs: [[GUARD, GUARD.replace('2E4<', '2E3<')]] },
+    { name: 'heartbeat-never-cleared', expect: ['bootGuard'], pairs: [['clearInterval(document.__acF42I)', 'clearInterval(0)']] },
+    { name: 'second-storage-read-added', expect: ['readGate'], pairs: [injectAfterRead('try{chrome.storage.local.get("logPage",function(){})}catch(e){}')] },
+    { name: 'flag-read-from-the-wrong-key', expect: ['pageTouch'], pairs: [['if(!(r&&r.advOpts&&r.advOpts.noJsApi))__acF42Boot()', 'if(!(r&&r.advOpts&&r.advOpts.noJsApiX))__acF42Boot()']] },
+    { name: 'window-global-written-in-the-on-state', expect: ['pageTouch'], pairs: [injectAfterRead('window.__acF42Probe=1;')] },
+    { name: 'element-created-in-the-on-state', expect: ['pageTouch'], pairs: [injectAfterRead('try{document.createElement("script")}catch(e){}')] },
+    { name: 'interval-armed-in-the-on-state', expect: ['pageTouch'], pairs: [injectAfterRead('try{setInterval(function(){},1E4)}catch(e){}')] },
+    { name: 'document-written-in-the-on-state', expect: ['pageTouch'], pairs: [injectAfterRead('try{document.__acF42Probe=1}catch(e){}')] },
+    { name: 'window-message-listener-at-top-level', expect: ['pageTouch'], pairs: [injectAfterRead('try{window.addEventListener("message",function(){})}catch(e){}')] },
+    { name: 'document-message-listener-at-top-level', expect: ['pageTouch'], pairs: [injectAfterRead('try{document.addEventListener("message",function(){})}catch(e){}')] },
+    { name: 'fail-open-call-removed-from-the-catch', expect: ['failOpen'], pairs: [[ANCHOR_AFTER_READ, '}catch(e){}' + ON_TRY]] },
+    // un-hoisting the boot is one regression that is visible twice: nothing installs at all
+    // (pageTouch) and the no-storage fail-open dies with it (failOpen).
+    { name: 'boot-is-no-longer-a-hoisted-declaration', expect: ['pageTouch', 'failOpen'], pairs: [['function __acF42Boot(){', 'var __acF42Boot=function(){']] },
+  ];
+  for (const m of MUT) {
+    let s = shipped, fair = true;
+    for (const [from, to] of m.pairs) {
+      if (!from || cnt(s, from) !== 1) { mBad.push(m.name + ': anchor found ' + (from ? cnt(s, from) : '0 (empty anchor)') + ' time(s): ' + JSON.stringify(String(from).slice(0, 60))); fair = false; break; }
+      if (from.indexOf('/*') < 0 && cnt(acStripComments(s), from) !== 1) { mBad.push(m.name + ': the anchor is prose, not code: ' + JSON.stringify(from.slice(0, 60))); fair = false; break; }
+      s = s.split(from).join(to);
+    }
+    if (!fair) continue;
+    if (s === shipped) { mBad.push(m.name + ': the mutation changed NOTHING (NO-OP)'); continue; }
+    try { new vm.Script(s, { filename: 'B73-mut-' + m.name }); }
+    catch (e) { mBad.push(m.name + ': not a fair mutation — the mutated copy does not compile (' + String((e && e.message) || e) + ')'); continue; }
+    const got = failing(assess(s));
+    const want = GROUPS.filter((k) => m.expect.includes(k));
+    if (got.join(',') !== want.join(',')) mBad.push(m.name + ': expected exactly [' + want.join(',') + '] to go red, got [' + got.join(',') + ']');
+  }
+  let after = '';
+  try { after = SHA(fs.readFileSync(F42, 'utf8')); } catch (e) { after = 'unreadable: ' + ((e && e.message) || e); }
+  if (after !== before) mBad.push('the mutation proof WROTE to mv3-build: the re-read copy hashes ' + after + ', the run started from ' + before);
+
+  const bad = failing(base).map((k) => k + ': ' + base[k].join('; '));
+  check('advOpts.noJsApi (Disable page scripting): file42 writes NOTHING to the page when the option is on — no window/document listener, no global, no element, no document.__acF42/__acF42I/__acF42T assignment, no setInterval — and installs all five when it is off (2026-12-31, live run)',
+    bad.length === 0,
+    bad.length ? bad.join(' | ')
+      : 'shipped file42 loaded in 8 vm worlds (ON, ON-then-OFF same document, OFF, live holder, dead holder, heartbeat, sandbox, throwGet); document assignments counted through a Proxy, listeners/globals/elements/timers counted per world');
+  check('the B73 page-touch pin has teeth: ' + MUT.length + ' in-process mutations of the shipped file42, each caught by exactly the group that documents it, shipped bytes hash-identical afterwards (2026-12-31)',
+    mBad.length === 0,
+    mBad.length ? 'NOT detected: ' + mBad.join('; ') : 'all ' + MUT.length + ' mutations rejected; mv3-build/file42.js still hashes ' + before.slice(0, 16) + '…');
+  note('B73 group split', 'bootGuard/readGate are the source-only half (placement + one read, checked on comment-blanked code) — pageTouch/failOpen are MEASURED by running the shipped bytes. A guard-placement regression is therefore visible to both by design, and the mutation table states it instead of hiding it.');
+}
+
+// ---------- B74. advOpts.noJsApi: the worker refuses every page-injection path (2026-12-31) ----------
+// The SW is the real enforcement (file42 only avoids being bridged). With the option ON
+// no user script may run (execUserFunc), no MAIN-world injection may happen
+// (execMainWorld, and the USER_SCRIPT runInPageCtx channel __acHandleUserMainWorld), and
+// the chrome.tabs.executeScript / chrome.tabs.insertCSS shim must not inject either —
+// that is case "execScript" / case "insertCSS", the WORKER side of the mv3_shim.js
+// polyfill (the plan calls it the "executeScript" handler; the case label is
+// "execScript", the shim sends cmd:"execScript" from chrome.tabs.executeScript).
+// Every refusal logs EXACTLY one line
+//   [AC-MV3] JS API disabled by option — refused <path>
+// and answers the caller with the error text "JS API disabled by option".
+// WHAT RUNS (not grepped): the SHIPPED sw.js bytes — the gate block (cached flag, the
+// marker/error constants, __acSetNoJsApi / __acFlushJsApiGate / __acJsApiGate /
+// __acIsOwnExtensionTab), the onMessage listener and __acHandleUserMainWorld — sliced
+// out of the file and executed in a vm against stub chrome.* (the B46/B68 pattern).
+// The refusal DECISIONS, the marker text, the answer shape, the deferral and the replay
+// are therefore MEASURED: a change that keeps the strings but flips the logic
+// (`if (AC_NOJS_API)` → `if (true)`, drop refuse(), answer instead of defer, remove the
+// queue cap) goes RED here.
+// Three scenarios, all driven against the shipped code:
+//   (A) flag ON  — every path refuses with its marker and injects nothing; the ONLY
+//         thing still injected is the extension's own popup document (own-origin tab);
+//   (B) flag OFF — nothing is refused (negative control: execUserFunc reaches the NEXT
+//         guard, the shim injects, the userMainWorld channel answers a result);
+//   (C) flag unknown — the call is deferred (no answer, no injection, no marker) and is
+//         REPLAYED when the read resolves: released as OFF it runs, released as ON it is
+//         refused. Nothing is dropped, which is what the plan requires of the buffer.
+// The caching itself mirrors advOpts.logSw (same read, same onChanged listener, same
+// 500 ms safety net) — pinned statically below, since a second or hanging read would
+// only show up as a worker that never opens the gate.
+{
+  const bad = [];
+  const js = (v) => { try { return JSON.stringify(v); } catch (e) { return String(v); } };
+  const sw = fs.readFileSync(path.join(MV3, 'sw.js'), 'utf8');
+  const swC = acStripComments(sw);                    // markers must be found in CODE, not in prose
+  const ID = 'lkaihdpfpifdlgoapbfocpmekbokmcfd';      // chrome.runtime.id in the harness sandbox
+  const OTHER_ID = 'fffbfhabnlmdklncahofcbbdjljkdcjn';// some other extension (fixed ids in this repo)
+  const MARK = '[AC-MV3] JS API disabled by option — refused ';
+  const ERR = 'JS API disabled by option';
+  const CHECK = 'advOpts.noJsApi (Disable page scripting): the worker refuses every page-injection path, defers and replays what arrives before the flag is known, and exempts only its own popup tab (2026-12-31)';
+  const PATHS = {
+    execUserFunc: 'if (msg.type === "execUserFunc") {',
+    execMainWorld: 'if (msg.type === "execMainWorld") {',
+    userMainWorld: 'function __acHandleUserMainWorld(m, sender, send) {',
+    tabsExecuteScript: 'case "execScript": {',
+    tabsInsertCSS: 'case "insertCSS": {',
+  };
+  // ---------- static: the cache mirrors the advOpts.logSw pattern ----------
+  if (!/let AC_NOJS_API = false;/.test(swC)) bad.push('no cached flag in the worker (let AC_NOJS_API = false; is gone)');
+  if (!/__acSetNoJsApi\(!!\(r && r\.advOpts && r\.advOpts\.noJsApi\)\)/.test(swC)) bad.push('the option is not cached by the existing advOpts read (the advOpts.logSw callback must fill it too)');
+  if (!/__acSetNoJsApi\(!!\(\(changes\.advOpts\.newValue \|\| \{\}\)\.noJsApi\)\)/.test(swC)) bad.push('storage.onChanged no longer keeps the flag live (advOpts.newValue.noJsApi)');
+  if (!/setTimeout\(\(\) => \{ if \(!__acLogApplied\)/.test(swC)) bad.push('the 500 ms safety net of the advOpts read is gone');
+  if (!/__acSetNoJsApi\(AC_NOJS_API\); \}, 500\)/.test(swC)) bad.push('the 500 ms safety net does not release the gate — a never-resolving read would stall every injection path forever');
+  if (!/self\.__acNoJsApi = AC_NOJS_API/.test(swC)) bad.push('the cached value is not published on the worker global (self.__acNoJsApi), where the bundle and any other worker code reads it');
+  if (!/const AC_NOJS_API_ERR = "JS API disabled by option";/.test(swC)) bad.push('the refusal error text is not the pinned "JS API disabled by option"');
+  if (!/const AC_NOJS_API_MARK = "\[AC-MV3\] JS API disabled by option — refused "/.test(swC)) bad.push('the refusal marker is not the pinned "[AC-MV3] JS API disabled by option — refused "');
+  if (!/console\.warn\(AC_NOJS_API_MARK \+ path\)/.test(swC)) bad.push('the gate does not log exactly one marker line per refusal');
+  if (!/if \(!__acNoJsApiApplied\)/.test(swC) || !/__acJsApiBuf\.push\(defer\)/.test(swC) || !/__acJsApiBuf\.splice\(0, __acJsApiBuf\.length\)/.test(swC)) bad.push('the gate no longer buffers and replays (queue push/splice missing) — a call that arrives before the read resolves would be dropped or run blind');
+  if (!/const __AC_JSAPI_BUF_MAX = \d+/.test(swC) || !/__acJsApiBuf\.length < __AC_JSAPI_BUF_MAX/.test(swC)) bad.push('the deferred queue has no cap — a hung storage read would grow it without bound');
+  // ---------- static: the five entry points are gated, each with its own path name ----------
+  Object.keys(PATHS).forEach((name) => {
+    const text = PATHS[name];
+    const anchor = swC.indexOf(text);
+    if (anchor < 0) { bad.push('entry point "' + text + '" is gone — rewrite this pin'); return; }
+    const body = acBraceBlock(swC, anchor + text.length - 1);
+    if (body === null) { bad.push('braces around ' + text + ' never balance — extraction point moved'); return; }
+    if (!body.includes("__acJsApiGate('" + name + "'")) bad.push(text + ' has no __acJsApiGate("' + name + '") refusal');
+    if (!body.includes('AC_NOJS_API_ERR')) bad.push(text + ' does not answer with the pinned error text');
+    if (!body.includes('() => __acOnRuntimeMessage(msg, sender, sendRes)') &&
+        !body.includes('() => __acHandleUserMainWorld(m, sender, send)')) {
+      bad.push(text + ' defers without a replay closure — a deferred call would be DROPPED');
+    }
+  });
+  if (!/if \(msg\.type === "execUserFunc"\)[\s\S]{0,7000}?__acJsApiGate\('execUserFunc'[\s\S]{0,7000}?userScripts API unavailable/.test(swC)) {
+    bad.push('the execUserFunc refusal is not BEFORE the userScripts fast-fail block (and not at the top of the branch)');
+  }
+  if (!/__acUsWrap\(\{ error: AC_NOJS_API_ERR \}\)/.test(swC)) bad.push('__acHandleUserMainWorld does not answer the disabled error inside its channel envelope (__acUsWrap)');
+  if (!/const doInject = \(\) => \{/.test(swC) || !/const doInsert = \(\) => \{/.test(swC)) bad.push('the two shim cases no longer keep their work in one closure, so the own-tab exemption and the gate cannot both decide it');
+  if (!/__acIsOwnExtensionTab\(msg\.tabId, \(isOwn\) => \{/.test(swC)) bad.push('the shim cases do not consult the worker-side own-tab lookup before refusing');
+  if (!/if \(isOwn\) \{ doInject\(\); return; \}/.test(swC) || !/if \(isOwn\) \{ doInsert\(\); return; \}/.test(swC)) bad.push('the own-origin exemption is gone (the extension popup would be refused too)');
+  // ---------- static: the shipped default (option OFF) pays NOTHING for the option ----------
+  // These two cases are a hot path (file15 actions, file70 _wj, the file43.js hover
+  // probe). The own-tab question can only matter when the option is ON or the advOpts
+  // read is still pending, so a read-only accessor has to exist and the cases have to
+  // take it FIRST — the numbers themselves are measured in (B) below, this is the shape.
+  const knownOffAt = swC.indexOf('function __acJsApiKnownOff(');
+  const gateAt = swC.indexOf('function __acJsApiGate(');
+  const ownAt = swC.indexOf('function __acIsOwnExtensionTab(');
+  if (knownOffAt < 0) {
+    bad.push('the gate exposes no read-only __acJsApiKnownOff() — the shim cases would have to read the cached flag themselves or ask chrome.tabs.get on every injection, option or no option');
+  } else {
+    if (!/return __acNoJsApiApplied && !AC_NOJS_API;/.test(swC.slice(knownOffAt, knownOffAt + 400))) {
+      bad.push('__acJsApiKnownOff() does not answer "the advOpts read resolved AND the option is off" — an accessor that ignores __acNoJsApiApplied would let the fast path inject before the flag is known');
+    }
+    if (!(gateAt >= 0 && gateAt < knownOffAt && knownOffAt < ownAt)) {
+      bad.push('__acJsApiKnownOff() does not live next to __acJsApiGate (the cached flag must stay private to the gate block)');
+    }
+  }
+  // The cached flag stays PRIVATE to the gate block: what the decision paths may use is
+  // the two accessors only. (The sanctioned bare reads are the writer __acSetNoJsApi, the
+  // gate itself, __acJsApiKnownOff and the advOpts read / onChanged / 500 ms net that fill
+  // it — all inside the option block of sw.js; checked just below, where the shipped
+  // functions are sliced out.)
+  [['case "execScript": {', 'doInject', 'execScript'], ['case "insertCSS": {', 'doInsert', 'insertCSS']].forEach((p) => {
+    const at = swC.indexOf(p[0]);
+    if (at < 0) { bad.push('sw.js: ' + p[0] + ' is gone — rewrite this pin'); return; }
+    const body = acBraceBlock(swC, at + p[0].length - 1);
+    if (body === null) { bad.push('sw.js: braces around ' + p[0] + ' never balance'); return; }
+    const fast = body.indexOf('if (__acJsApiKnownOff()) { ' + p[1] + '(); return true; }');
+    const ask = body.indexOf('__acIsOwnExtensionTab(msg.tabId');
+    if (fast < 0) bad.push(p[0] + ' has no __acJsApiKnownOff() fast path in front of the work — with the option OFF (the shipped default) every chrome.tabs.' + p[2] + ' would pay a chrome.tabs.get round trip plus a guard timer');
+    if (ask < 0) bad.push(p[0] + ' lost the own-origin lookup — the extension popup could not be exempted any more');
+    else if (fast >= 0 && fast > ask) bad.push(p[0] + ' asks chrome.tabs.get BEFORE the fast path — the option would still cost a round trip when it is off');
+    if (/\bAC_NOJS_API\b/.test(body)) bad.push(p[0] + ' reads the cached flag directly instead of the accessors of the gate block');
+  });
+  // ---------- static: the listener is named, and is the single replay entry ----------
+  if (!/const __acOnRuntimeMessage = \(msg, sender, sendRes\) => \{/.test(swC)) bad.push('the onMessage listener is not the named __acOnRuntimeMessage — a deferred call cannot be replayed');
+  if (!/chrome\.runtime\.onMessage\.addListener\(__acOnRuntimeMessage\)/.test(swC)) bad.push('__acOnRuntimeMessage is not registered on chrome.runtime.onMessage — the gate would defer into a listener nobody calls');
+  if ((swC.match(/\(\) => __acOnRuntimeMessage\(msg, sender, sendRes\)/g) || []).length !== 4) {
+    bad.push('expected 4 listener-side replay closures, found ' + (swC.match(/\(\) => __acOnRuntimeMessage\(msg, sender, sendRes\)/g) || []).length);
+  }
+  // ---------- behavioural: run the shipped gate + the shipped listener ----------
+  const fnSrc = (src, name) => {
+    const key = 'function ' + name + '(';
+    const i = src.indexOf(key);
+    if (i < 0) return null;
+    const open = src.indexOf('{', i);
+    if (open < 0) return null;
+    const body = acBraceBlock(src, open);
+    if (body === null) return null;
+    return src.slice(i, open + 1 + body.length + 1);
+  };
+  const pre = fs.readFileSync(path.join(MV3, 'sw_prelude.js'), 'utf8');
+  const gateStart = swC.indexOf('let AC_NOJS_API = false;');
+  const ownIdx = swC.indexOf('function __acIsOwnExtensionTab(');
+  const ownFn = fnSrc(swC, '__acIsOwnExtensionTab');   // sliced from the SAME (comment-blanked) text
+  const listenerAnchor = 'const __acOnRuntimeMessage = (msg, sender, sendRes) =>';
+  const li = swC.indexOf(listenerAnchor);
+  const lb = li < 0 ? null : acBraceBlock(swC, li + listenerAnchor.length);
+  // The decision paths use ONLY the accessors of the gate block (see the note above):
+  // a listener that read the cached flag itself would split the deferral state.
+  if (lb && /\bAC_NOJS_API\b/.test(lb)) bad.push('the onMessage listener reads the cached flag directly — every entry point must decide through __acJsApiGate / __acJsApiKnownOff so the deferral state stays in one place');
+  if (ownFn && /\bAC_NOJS_API\b/.test(ownFn)) bad.push('__acIsOwnExtensionTab consults the cached flag itself — it is the tab lookup, not the decision (the two shim cases decide, through the accessors)');
+  const usWrap = fnSrc(sw, '__acUsWrap');
+  const humw = fnSrc(sw, '__acHandleUserMainWorld');
+  const inject = fnSrc(pre, '__acInjectCode');
+  const missing = [];
+  if (gateStart < 0) missing.push('the gate block (let AC_NOJS_API = false;)');
+  if (ownIdx < 0 || !ownFn) missing.push('__acIsOwnExtensionTab');
+  if (!lb) missing.push('the __acOnRuntimeMessage listener body');
+  if (!usWrap) missing.push('__acUsWrap');
+  if (!humw) missing.push('__acHandleUserMainWorld');
+  if (!inject) missing.push('__acInjectCode (sw_prelude)');
+  if (missing.length) {
+    bad.push('could not extract ' + missing.join(', ') + ' — the extraction anchors of this pin moved');
+    check(CHECK, false, bad.join('; '));
+  } else {
+    // The gate region, verbatim from sw.js, plus the shipped listener and the shipped
+    // userMainWorld channel. Stand-ins are ONLY chrome.*, the sw_prelude protected-page
+    // helpers and the console (a recording console is what makes the markers assertable).
+    const gateSrc = swC.slice(gateStart, ownIdx + ownFn.length);
+    const mk = () => {
+      const rec = { ctx: null, threw: null, log: [], ans: [], scriptCalls: [], cssCalls: [], usCalls: [], getCalls: [], timers: [], tabs: {}, self: {} };
+      function sink() { rec.log.push(Array.prototype.slice.call(arguments).map(String).join(' ')); }
+      const sb = {};
+      sb.console = { log: sink, warn: sink, error: sink, info: sink, debug: sink };
+      sb.self = rec.self;
+      sb.setTimeout = (fn, ms) => { rec.timers.push(ms); return rec.timers.length; }; // recorded, never fired
+      sb.clearTimeout = () => {};
+      sb.__acIsProtectedPage = () => true;          // the flag-OFF control stops at the NEXT guard
+      sb.__acNotifyProtected = () => { rec.log.push('notifyProtected'); };
+      sb.__acProtectedMsg = 'AC-MV3-PROTECTED-PAGE';
+      sb.__acUsFailed = false;
+      sb.__acEncVal = (v) => JSON.parse(JSON.stringify(v === undefined ? null : v));
+      sb.rec = rec;
+      sb.chrome = {};
+      sb.chrome.runtime = { id: ID, lastError: null };
+      sb.chrome.tabs = { get: (id, cb) => { rec.getCalls.push(id); cb(rec.tabs[id] || null); } };  // the WORKER's own tab lookup, COUNTED
+      sb.chrome.scripting = {
+        executeScript: (o) => { rec.scriptCalls.push(o); return Promise.resolve([{ result: { ok: 1 } }]); },
+        insertCSS: (o) => { rec.cssCalls.push(o); return Promise.resolve([]); },
+      };
+      sb.chrome.userScripts = { execute: (o) => { rec.usCalls.push(o); return Promise.resolve([{ result: { ok: 1 } }]); } };
+      const ctx = vm.createContext(sb);
+      const src = [
+        gateSrc,
+        'var __acOnRuntimeMessage = (msg, sender, sendRes) => {' + lb + '};',
+        usWrap, humw, inject,
+        'var __dr = function (m, s, tag) { return __acOnRuntimeMessage(m, s, function (r) { rec.ans.push([tag, r]); }); };',
+        'var __drU = function (m, s, tag) { __acHandleUserMainWorld(m, s, function (r) { rec.ans.push([tag, r]); }); };',
+      ].join('\n;\n');
+      try { vm.runInContext(src, ctx, { filename: 'B74-sw.js' }); }
+      catch (e) { rec.threw = 'the extracted shipped code did not run: ' + ((e && e.message) || e); }
+      rec.ctx = ctx;
+      return rec;
+    };
+    const ansOf = (rec, tag) => { const hit = rec.ans.filter(a => a[0] === tag); return hit.length ? hit[0][1] : undefined; };
+    const markers = (rec) => rec.log.filter(l => l.indexOf(MARK) === 0);
+    const drive = (rec, code) => { try { return vm.runInContext(code, rec.ctx); } catch (e) { bad.push('drive threw (' + code.slice(0, 40) + '): ' + ((e && e.message) || e)); return undefined; } };
+    const WEB = { tab: { id: 5, url: 'https://example.org/' }, frameId: 0 };
+
+    // ---- (A) option ON: every path refuses with its marker, nothing reaches Chrome ----
+    const on = mk();
+    if (on.threw) bad.push(on.threw);
+    else {
+      drive(on, '__acSetNoJsApi(true);');
+      if (on.self.__acNoJsApi !== true) bad.push('ON: self.__acNoJsApi was not published (got ' + js(on.self.__acNoJsApi) + ') — other worker code cannot read the flag');
+      drive(on, '__dr({type:"execUserFunc",code:"1+1",id:"i1",args:[],ctx:{}},' + js(WEB) + ',1)');
+      drive(on, '__dr({type:"execMainWorld",code:"1+1"},' + js(WEB) + ',2)');
+      drive(on, '__drU({__acUs:"mainWorld",code:"1+1",tabId:5,frameId:0},{tab:{id:5},frameId:0},3)');
+      drive(on, 'rec.tabs[5]={url:"https://example.org/"};__dr({cmd:"execScript",tabId:5,files:["file42.js"]},{},4)');
+      drive(on, 'rec.tabs[5]={url:"https://example.org/"};__dr({cmd:"insertCSS",tabId:5,files:["a.css"]},{},5)');
+      // the extension's OWN popup document (file71.html, _Fo) stays injectable…
+      drive(on, 'rec.tabs[9]={url:"chrome-extension://' + ID + '/file71.html?runId=1"};__dr({cmd:"execScript",tabId:9,files:["file42.js"]},{},6)');
+      drive(on, 'rec.tabs[9]={url:"chrome-extension://' + ID + '/file71.html?runId=1"};__dr({cmd:"insertCSS",tabId:9,files:["a.css"]},{},7)');
+      // … and a message that CLAIMS an own-origin url does not buy itself the exemption…
+      drive(on, 'rec.tabs[11]={url:"https://evil.example/"};__dr({cmd:"execScript",tabId:11,files:["f.js"],url:"chrome-extension://' + ID + '/file71.html",tabUrl:"chrome-extension://' + ID + '/file71.html",origin:"chrome-extension://' + ID + '"},{},8)');
+      // … nor does another extension page count as own (the id is compared, not the scheme)
+      drive(on, 'rec.tabs[13]={url:"chrome-extension://' + OTHER_ID + '/file71.html"};__dr({cmd:"execScript",tabId:13,files:["f.js"]},{},9)');
+      drive(on, 'rec.tabs[15]={url:"chrome-extension://' + OTHER_ID + '/x.css"};__dr({cmd:"insertCSS",tabId:15,files:["a.css"]},{},10)');
+    }
+    // ---- (B) option OFF: nothing is refused (negative control, so (A) has teeth) ----
+    const off = mk();
+    if (off.threw) bad.push(off.threw);
+    else {
+      drive(off, '__acSetNoJsApi(false);');
+      if (off.self.__acNoJsApi !== false) bad.push('OFF: self.__acNoJsApi is not false');
+      drive(off, '__dr({type:"execUserFunc",code:"1+1",id:"i1",args:[],ctx:{}},' + js(WEB) + ',1)');
+      drive(off, 'rec.tabs[5]={url:"https://example.org/"};__dr({cmd:"execScript",tabId:5,files:["file42.js"]},{},2)');
+      drive(off, '__drU({__acUs:"mainWorld",code:"1+1",tabId:5,frameId:0},{tab:{id:5},frameId:0},3)');
+      // BURST — the latency claim, measured and not asserted. These two cases are the hot
+      // path (file15 actions, file70 _wj, the file43.js hover probe): with the option OFF
+      // (the shipped default) a burst of 40 injections must reach chrome.scripting without
+      // a SINGLE chrome.tabs.get. Any own-tab lookup here is a round trip + a guard timer
+      // paid by every action for a switch that is off.
+      drive(off, 'for (let i = 0; i < 20; i++) __dr({cmd:"execScript",tabId:5,files:["file42.js"]},{},1000+i);');
+      drive(off, 'for (let i = 0; i < 20; i++) __dr({cmd:"insertCSS",tabId:5,files:["a.css"]},{},2000+i);');
+    }
+    // ---- (C) flag still unknown: defer (no answer, no injection), then replay ----
+    const deferred = mk();
+    let deferredRet;
+    // What the call did BEFORE the flag was known has to be captured at that moment —
+    // releasing the queue (the next line) is what makes the answer appear.
+    const pre = { ans: 0, calls: 0, marks: 0 };
+    if (deferred.threw) bad.push(deferred.threw);
+    else {
+      deferredRet = drive(deferred, '__dr({cmd:"execScript",tabId:5,files:["file42.js"]},{},1)');
+      pre.ans = deferred.ans.length;
+      pre.calls = deferred.scriptCalls.length;
+      pre.marks = markers(deferred).length;
+      drive(deferred, '__acSetNoJsApi(false);');                       // released as OFF → must RUN
+    }
+    const deferredOff = mk();
+    if (!deferredOff.threw) {
+      drive(deferredOff, '__dr({type:"execUserFunc",code:"1+1",id:"i1",args:[],ctx:{}},' + js(WEB) + ',1)');
+      drive(deferredOff, '__acSetNoJsApi(true);');                     // released as ON → must be REFUSED
+    }
+
+    setTimeout(() => {
+      // the deferral contract first (it is the "do not drop messages" requirement)
+      if (!deferred.threw) {
+        if (deferredRet !== true) bad.push('C: a deferred call returned ' + js(deferredRet) + ' — the listener must keep the channel open (return true)');
+        if (pre.ans) bad.push('C: a deferred call answered before the flag was known: ' + js(deferred.ans));
+        if (pre.calls) bad.push('C: a deferred call injected before the flag was known: ' + js(deferred.scriptCalls));
+        if (pre.marks) bad.push('C: a deferred call logged a refusal before the flag was known: ' + js(markers(deferred)));
+        const r = ansOf(deferred, 1);
+        if (!Array.isArray(r) || !r.length) bad.push('C: the deferred call was DROPPED — the replay never answered (answer ' + js(r) + ')');
+        if (!deferred.scriptCalls.some(c => c.target && c.target.tabId === 5)) bad.push('C: the replayed call never injected: ' + js(deferred.scriptCalls));
+      }
+      if (!deferredOff.threw) {
+        const r2 = ansOf(deferredOff, 1);
+        if (!r2 || r2.error !== ERR) bad.push('C: a call deferred while the flag was unknown was not refused when it resolved to ON (answer ' + js(r2) + ')');
+        if (!markers(deferredOff).includes(MARK + 'execUserFunc')) bad.push('C: the deferred-then-refused call logged no marker');
+      }
+      if (!off.threw) {
+        const a1 = ansOf(off, 1);
+        if (!a1 || a1.error !== 'AC-MV3-PROTECTED-PAGE') bad.push('B: execUserFunc did not reach the next guard with the option off (answer ' + js(a1) + ')');
+        if (a1 && a1.error === ERR) bad.push('B: execUserFunc answered the disabled error although the option is off');
+        if (!off.scriptCalls.some(c => c.target && c.target.tabId === 5)) bad.push('B: case "execScript" did not inject with the option off: ' + js(off.scriptCalls));
+        const a2 = ansOf(off, 2);
+        if (!Array.isArray(a2) || !a2.length) bad.push('B: case "execScript" did not answer with the injection result: ' + js(a2));
+        const a3 = ansOf(off, 3);
+        if (!a3 || a3.__acUsRes !== 1 || !a3.v || !('result' in a3.v)) bad.push('B: the userMainWorld channel returned no result with the option off: ' + js(a3));
+        if (markers(off).length) bad.push('B: a refusal marker was logged although the option is off: ' + js(markers(off)));
+        // THE LATENCY CLAIM, MEASURED: with the option OFF (the shipped default) the
+        // burst must reach chrome.scripting without a single chrome.tabs.get, and every
+        // message must still be injected and answered.
+        if (off.getCalls.length) bad.push('B: the option is OFF and the shim path still asked chrome.tabs.get ' + off.getCalls.length + ' time(s) (' + js(off.getCalls) + ') — every file15 action / file70 _wj / file43 hover-probe injection would pay a round trip plus a guard timer for a switch that is off');
+        let execMiss = 0, cssMiss = 0;
+        for (let i = 0; i < 20; i++) {
+          const e = ansOf(off, 1000 + i); if (!Array.isArray(e) || !e.length) execMiss++;
+          const c = ansOf(off, 2000 + i); if (!c || c.error) cssMiss++;
+        }
+        if (execMiss) bad.push('B: ' + execMiss + '/20 burst execScript messages got no injection result — the fast path drops messages');
+        if (cssMiss) bad.push('B: ' + cssMiss + '/20 burst insertCSS messages got no answer — the fast path drops messages');
+        if (off.scriptCalls.length !== 21) bad.push('B: expected 21 chrome.scripting.executeScript calls (1 + a 20-message burst) with the option off, got ' + off.scriptCalls.length);
+        if (off.cssCalls.length !== 20) bad.push('B: expected 20 chrome.scripting.insertCSS calls with the option off, got ' + off.cssCalls.length);
+      }
+      if (!on.threw) {
+        if (on.self.__acNoJsApi !== true) bad.push('A: self.__acNoJsApi is not published true');
+        [['execUserFunc', 1], ['execMainWorld', 2]].forEach((p) => {
+          const a = ansOf(on, p[1]);
+          if (!a || a.error !== ERR) bad.push('A: ' + p[0] + ' answered ' + js(a) + ', expected ' + js({ error: ERR }));
+          if (!markers(on).includes(MARK + p[0])) bad.push('A: ' + p[0] + ' logged no marker — expected ' + js(MARK + p[0]));
+        });
+        const umw = ansOf(on, 3);
+        if (!umw || umw.__acUsRes !== 1 || !umw.v || umw.v.error !== ERR) bad.push('A: the userMainWorld channel answered ' + js(umw) + ', expected the disabled error inside the __acUsWrap envelope');
+        if (!markers(on).includes(MARK + 'userMainWorld')) bad.push('A: the userMainWorld channel logged no marker');
+        [4, 5, 8, 9, 10].forEach((tag) => {
+          const a = ansOf(on, tag);
+          if (!a || a.error !== ERR) bad.push('A: web-targeted shim case tag=' + tag + ' answered ' + js(a) + ', expected ' + js({ error: ERR }));
+        });
+        if (!markers(on).includes(MARK + 'tabsExecuteScript')) bad.push('A: case "execScript" logged no tabsExecuteScript marker');
+        if (!markers(on).includes(MARK + 'tabsInsertCSS')) bad.push('A: case "insertCSS" logged no tabsInsertCSS marker');
+        // With the option ON every shim message must be decided by exactly ONE
+        // chrome.tabs.get (the own-origin question) — no guessing, no double lookup.
+        const countLookups = (id) => on.getCalls.filter(x => x === id).length;
+        [[5, 2], [9, 2], [11, 1], [13, 1], [15, 1]].forEach((p) => {
+          const got = countLookups(p[0]);
+          if (got !== p[1]) bad.push('A: tab ' + p[0] + ' asked chrome.tabs.get ' + got + ' time(s), expected exactly ' + p[1] + ' (one own-origin decision per shim message): ' + js(on.getCalls));
+        });
+        if (on.getCalls.length !== 7) bad.push('A: expected 7 own-tab lookups (exactly one per shim message) with the option ON, got ' + on.getCalls.length + ': ' + js(on.getCalls));
+        if (markers(on).some(l => /undefined|null|\s$/.test(l.slice(MARK.length)))) bad.push('A: a refusal marker carries no clean path name: ' + js(markers(on)));
+        const webTargets = [5, 11, 13, 15];
+        if (on.scriptCalls.some(c => c.target && webTargets.indexOf(c.target.tabId) >= 0)) bad.push('A: chrome.scripting.executeScript ran for a web page: ' + js(on.scriptCalls));
+        if (on.cssCalls.some(c => c.target && webTargets.indexOf(c.target.tabId) >= 0)) bad.push('A: chrome.scripting.insertCSS ran for a web page: ' + js(on.cssCalls));
+        if (on.usCalls.length) bad.push('A: chrome.userScripts.execute ran although the option is on: ' + js(on.usCalls));
+        if (on.scriptCalls.filter(c => c.target && c.target.tabId === 9).length !== 1) bad.push('A: the own-origin popup tab was not injected exactly once: ' + js(on.scriptCalls));
+        if (on.cssCalls.filter(c => c.target && c.target.tabId === 9).length !== 1) bad.push('A: the own-origin popup tab did not get its insertCSS: ' + js(on.cssCalls));
+        const a6 = ansOf(on, 6);
+        if (!Array.isArray(a6) || !a6.length) bad.push('A: the popup execScript request was not answered with the injection result: ' + js(a6));
+      }
+      check(CHECK, bad.length === 0, bad.length ? bad.join('; ')
+        : 'shipped gate + onMessage listener run in-process: 3 scenarios (ON / OFF / flag-unknown), 5 gated entry points, markers and answers asserted, own-tab exemption keyed on tabs.get + chrome.runtime.id');
+    }, 150);
+  }
+}
+
+// ---------- B75. advOpts.noJsApi: the popup exemption is keyed on the WORKER's tab lookup, and the refusal never reads like a toggle-off proof (2026-12-31) ----------
+// Two properties B74 can only measure from the outside:
+//  · the file71.html (_Fo) exemption must be decided by the worker's own
+//    chrome.tabs.get + chrome.runtime.id. A caller-supplied field (msg.url,
+//    msg.tabUrl, msg.origin) is worthless — a web page writes those — and a
+//    scheme-only test would exempt EVERY extension's page. Asserted here
+//    structurally (the message never enters the decision); B74 measures the
+//    spoof case live.
+//  · the refusal error text must NOT classify as proof that "Allow user scripts"
+//    is off. file42's __acUsToggleOff (the B70 latch) reads the error string of
+//    every execUserFunc answer, and two matching reports in a row gate every
+//    FN() eval for __AC_US_LATCH_MS. A refusal wording such as
+//    "user scripts disabled by option" would therefore switch the page bridge
+//    off for 15 s on every refused call. The shipped matcher is extracted and
+//    RUN against the shipped error text, so renaming the error into latch
+//    wording goes RED.
+{
+  const bad = [];
+  const sw = fs.readFileSync(path.join(MV3, 'sw.js'), 'utf8');
+  const swC = acStripComments(sw);
+  const f42 = fs.readFileSync(path.join(MV3, 'file42.js'), 'utf8');
+  const ownKey = 'function __acIsOwnExtensionTab(';
+  const ownAt = swC.indexOf(ownKey);
+  const ownBody = ownAt < 0 ? null : acBraceBlock(swC, ownAt + ownKey.length);
+  if (!ownBody) bad.push('sw.js: __acIsOwnExtensionTab is gone — the popup exemption has no worker-side decision');
+  else {
+    if (!/chrome\.tabs\.get\(/.test(ownBody)) bad.push('sw.js: the own-tab decision does not ask chrome.tabs.get (the URL must come from the worker, never from the message)');
+    if (!/'chrome-extension:\/\/' \+ chrome\.runtime\.id \+ '\/'/.test(ownBody)) bad.push('sw.js: the own-origin prefix is not built from chrome.runtime.id (a scheme-only test would exempt every extension page)');
+    if (!/tab\.url/.test(ownBody)) bad.push('sw.js: the decision does not read tab.url');
+    if (/\bmsg\b/.test(ownBody)) bad.push('sw.js: the own-tab decision reads the message — a web page controls it (the URL must come from tabs.get only)');
+  }
+  ['case "execScript": {', 'case "insertCSS": {'].forEach((label) => {
+    const at = swC.indexOf(label);
+    if (at < 0) { bad.push('sw.js: ' + label + ' is gone — rewrite this pin'); return; }
+    const body = acBraceBlock(swC, at + label.length - 1);
+    if (body === null) { bad.push('sw.js: braces around ' + label + ' never balance'); return; }
+    if (/msg\.(url|tabUrl|origin|href)\b/.test(body)) bad.push('sw.js: ' + label + ' trusts a caller-supplied url field (msg.url/msg.tabUrl/msg.origin) for the popup exemption');
+  });
+  const ERR_SHIP = (swC.match(/const AC_NOJS_API_ERR = "([^"]*)";/) || [])[1];
+  if (ERR_SHIP === undefined) bad.push('sw.js: the AC_NOJS_API_ERR constant is gone');
+  else if (ERR_SHIP !== 'JS API disabled by option') bad.push('sw.js: the refusal error text is ' + JSON.stringify(ERR_SHIP) + ', expected "JS API disabled by option"');
+  const latchRegion = acSlice(f42, 'const __AC_US_LATCH_MS=', 'Object.defineProperty(window,"FN"');
+  if (!latchRegion || !/__acUsToggleOff/.test(latchRegion)) bad.push('file42.js: the toggle-off latch region could not be located — rewrite this pin');
+  else if (ERR_SHIP !== undefined) {
+    try {
+      const quiet = { log() {}, warn() {}, error() {}, info() {}, debug() {} };
+      const api = new Function('window', 'console', 'Date', latchRegion + '\nreturn {__acUsToggleOff};')(
+        { __acUsOk: undefined, __acUsBad: 0 }, quiet, Date);
+      if (api.__acUsToggleOff(ERR_SHIP) !== false) {
+        bad.push('the refusal wording ' + JSON.stringify(ERR_SHIP) + ' counts as proof the "Allow user scripts" toggle is off — two refusals would gate every FN() eval for __AC_US_LATCH_MS (file42 toggle-off latch)');
+      }
+      // sanity: the matcher is not simply blind (the same run must still accept a
+      // genuine toggle-off report, otherwise the false above proves nothing)
+      if (api.__acUsToggleOff("User scripts for extension are not enabled — enable 'Allow user scripts' on chrome://extensions") !== true) {
+        bad.push('the extracted matcher accepted nothing — the assertion above is blind');
+      }
+    } catch (e) { bad.push('running the extracted file42 matcher threw: ' + ((e && e.message) || e)); }
+  }
+  check('advOpts.noJsApi: the popup exemption is decided by tabs.get + chrome.runtime.id (never by a message field), and the refusal wording does not latch the userScripts toggle (2026-12-31)',
+    bad.length === 0, bad.length ? bad.join('; ') : 'own-tab lookup read structurally, both shim cases checked for msg.url, shipped error text run through the shipped file42 matcher');
+}
+
+// ---------- B76. advOpts.noJsApi: the site bridge (_Zr) stays shut while "Disable page scripting (JS API)" is on (2026-12-31) ----------
+// _Zr (file62_mv3) is the ONLY injector of the webSettgs/ACtlExt site bridge and it calls
+// _Yk.scripting.executeScript directly, so it never passes the worker page-shim gate B74
+// measures: with the option on it would keep injecting into every site tab. Both of its
+// triggers — the tabs.onUpdated "complete" call in file62_mv3 and sw.js
+// __acReinjectSiteBridge() — run through the single decision at the top of _Zr, which reads
+// self.__acNoJsApi (the value sw.js __acSetNoJsApi publishes on the shared worker global)
+// AT CALL TIME: the bundle is importScripts'd into that same global and the flag changes
+// through storage.onChanged, so a value captured at load time would be wrong forever.
+// WHAT RUNS (not grepped): the shipped _Zr text, sliced out of file62_mv3.js and executed in
+// a vm against a stub _Yk.scripting.executeScript. Five scenarios: flag ON (no injection,
+// exactly one refusal line, no retry armed), flag OFF (the injection reaches Chrome — the
+// negative control that gives ON its teeth), flag still unpublished (no injection and no
+// refusal, one 250 ms retry armed; that retry injects when the value arrives as OFF and is
+// refused when it arrives as ON), and a flag that is never published (the retry stops instead
+// of keeping a tab on a timer forever). The bundled copy of _Zr is compared with the shipped
+// file, so a stale sw_core_bundle.js cannot carry an ungated bridge injector.
+{
+  const bad = [];
+  const CHECK = 'advOpts.noJsApi (Disable page scripting): the site bridge (_Zr) reads the shared worker flag before the scripting API, refuses with its marker when the option is on, injects when it is off, and waits (bounded) while the flag is unpublished (2026-12-31)';
+  const js = (v) => { try { return JSON.stringify(v); } catch (e) { return String(v); } };
+  const msg = (e) => String((e && e.message) || e);
+  const MARK = '[AC-MV3] JS API disabled by option — refused siteBridge';
+  const fnText = (src, name) => {
+    const key = 'function ' + name + '(';
+    const i = src.indexOf(key);
+    if (i < 0) return null;
+    const open = src.indexOf('{', i);
+    if (open < 0) return null;
+    const body = acBraceBlock(src, open);
+    if (body === null) return null;
+    return src.slice(i, open + 1 + body.length + 1);
+  };
+  const f62 = fs.readFileSync(path.join(MV3, 'file62_mv3.js'), 'utf8');
+  const f62C = acStripComments(f62);
+  const sw = fs.readFileSync(path.join(MV3, 'sw.js'), 'utf8');
+  const at = f62C.indexOf('function _Zr(');
+  if (at < 0) {
+    bad.push('file62_mv3.js: function _Zr is gone — rewrite this pin');
+    check(CHECK, false, bad.join('; '));
+  } else {
+    const body = acBraceBlock(f62C, at + 'function _Zr'.length);
+    if (body === null) bad.push('file62_mv3.js: the braces of _Zr never balance — its body cannot be read');
+    else {
+      const flag = body.indexOf('self.__acNoJsApi');
+      const inj = body.lastIndexOf('_Yk.scripting.executeScript');
+      if (flag < 0) bad.push('_Zr never reads self.__acNoJsApi — the site bridge ignores the option and injects regardless of it');
+      else if (inj < 0) bad.push('_Zr no longer calls _Yk.scripting.executeScript — the injection path moved, rewrite this pin');
+      else if (flag > inj) bad.push('_Zr reads self.__acNoJsApi AFTER the scripting call — the page is injected before the option is consulted');
+      if (!f62C.includes('_Zr(c)')) bad.push('file62_mv3.js: the tabs.onUpdated "complete" trigger no longer calls _Zr — one of the two triggers this gate is responsible for is gone');
+      if (!sw.includes('_Zr(t.id)')) bad.push('sw.js: __acReinjectSiteBridge no longer calls _Zr — the already-open-tab trigger is gone');
+    }
+    const zr = fnText(f62, '_Zr');
+    if (!zr) {
+      bad.push('could not extract _Zr from file62_mv3.js to run it — the extraction anchor moved');
+      check(CHECK, false, bad.join('; '));
+    } else {
+      const zrB = fnText(AC_BUNDLED.text, '_Zr');
+      if (!zrB) bad.push('sw_core_bundle.js: no _Zr in the bundle — the site bridge could never be injected');
+      else if (acStripComments(zr).replace(/\s+/g, ' ') !== acStripComments(zrB).replace(/\s+/g, ' ')) {
+        bad.push('sw_core_bundle.js: the bundled _Zr is NOT the shipped file62_mv3.js copy — stale bundle, rebuild per Docs/BUNDLE-BUILD.md');
+      }
+      const mk = (flag) => {
+        const rec = { inj: [], lines: [], timers: [], made: 0, self: {}, threw: null, ctx: null };
+        const sink = (...a) => rec.lines.push(a.map(String).join(' '));
+        const sb = {};
+        sb.console = { log: sink, warn: sink, error: sink, info: sink, debug: sink };
+        sb.self = rec.self;
+        if (flag !== 'unknown') rec.self.__acNoJsApi = flag;
+        sb.setTimeout = (fn, ms) => { rec.timers.push({ fn, ms }); rec.made++; return rec.timers.length; };
+        sb.clearTimeout = () => {};
+        sb._Yk = { scripting: { executeScript: (o) => { rec.inj.push(o); return Promise.resolve([{ result: 1 }]); } } };
+        const ctx = vm.createContext(sb);
+        try { vm.runInContext(zr, ctx, { filename: 'B76-file62_mv3.js' }); }
+        catch (e) { rec.threw = 'the extracted _Zr did not run: ' + msg(e); }
+        rec.ctx = ctx;
+        rec.call = (tabId) => { try { return vm.runInContext('_Zr(' + tabId + ')', ctx); } catch (e) { bad.push('_Zr(' + tabId + ') threw: ' + msg(e)); return undefined; } };
+        rec.fire = () => {
+          const t = rec.timers.shift();
+          if (!t) return false;
+          try { t.fn(); } catch (e) { bad.push('the retry timer threw: ' + msg(e)); }
+          return true;
+        };
+        rec.marks = () => rec.lines.filter(l => l.indexOf(MARK) === 0);
+        return rec;
+      };
+      const on = mk(true);
+      const off = mk(false);
+      const waitOff = mk('unknown');
+      const waitOn = mk('unknown');
+      const never = mk('unknown');
+      [on, off, waitOff, waitOn, never].forEach((r, i) => { if (r.threw) bad.push('scenario ' + i + ': ' + r.threw); });
+      if (!on.threw) {
+        on.call(7);
+        if (on.inj.length) bad.push('ON: chrome.scripting.executeScript ran ' + on.inj.length + ' time(s) although the option is on: ' + js(on.inj));
+        const m = on.marks();
+        if (m.length !== 1) bad.push('ON: expected exactly one refusal line, got ' + js(m));
+        else if (m[0] !== MARK) bad.push('ON: the refusal line is ' + js(m[0]) + ', expected ' + js(MARK));
+        if (on.timers.length) bad.push('ON: a refused call still armed a retry: ' + js(on.timers.map(t => t.ms)));
+      }
+      if (!off.threw) {
+        off.call(7);
+        if (off.inj.length !== 1) bad.push('OFF (negative control): expected exactly one injection, got ' + js(off.inj));
+        else {
+          const o = off.inj[0];
+          if (!o.target || o.target.tabId !== 7) bad.push('OFF: the injection did not target the tab it was called for: ' + js(o.target));
+          if (o.world !== 'ISOLATED') bad.push('OFF: world is ' + js(o.world) + ', expected ISOLATED (the bridge needs chrome.runtime, which MAIN world lacks)');
+          if (o.injectImmediately !== true) bad.push('OFF: injectImmediately is not true — the bridge would arrive after the page already settled');
+          if (!Array.isArray(o.args) || o.args[0] !== '2025.4.22') bad.push('OFF: the version argument is missing: ' + js(o.args));
+          if (typeof o.func !== 'function') bad.push('OFF: no injected function — the bridge cannot work');
+        }
+        if (off.marks().length) bad.push('OFF: a refusal line was logged although the option is off: ' + js(off.marks()));
+        if (off.timers.length) bad.push('OFF: an accepted call armed a retry: ' + js(off.timers.map(t => t.ms)));
+      }
+      if (!waitOff.threw) {
+        waitOff.call(9);
+        if (waitOff.inj.length) bad.push('UNKNOWN: the call injected before the flag was published: ' + js(waitOff.inj));
+        if (waitOff.marks().length) bad.push('UNKNOWN: the call refused before the flag was published: ' + js(waitOff.marks()));
+        if (waitOff.timers.length !== 1) bad.push('UNKNOWN: expected exactly one retry armed, got ' + js(waitOff.timers.map(t => t.ms)));
+        else if (waitOff.timers[0].ms !== 250) bad.push('UNKNOWN: the retry is armed at ' + waitOff.timers[0].ms + ' ms, expected 250');
+        waitOff.fire();                                        // retry while the flag is still unknown
+        if (waitOff.inj.length) bad.push('UNKNOWN: a retry injected while the flag was still unknown');
+        if (waitOff.timers.length !== 1) bad.push('UNKNOWN: the retry did not re-arm itself while the flag stayed unknown (count ' + waitOff.timers.length + ')');
+        waitOff.self.__acNoJsApi = false;                      // published OFF → the pending retry must inject
+        waitOff.fire();
+        if (!waitOff.inj.some(o => o.target && o.target.tabId === 9)) bad.push('UNKNOWN→OFF: the pending retry never injected once the flag was published: ' + js(waitOff.inj));
+      }
+      if (!waitOn.threw) {
+        waitOn.call(11);
+        waitOn.self.__acNoJsApi = true;                        // published ON → the pending retry must refuse
+        waitOn.fire();
+        if (waitOn.inj.length) bad.push('UNKNOWN→ON: the retry injected although the flag was published ON: ' + js(waitOn.inj));
+        if (waitOn.marks().length !== 1) bad.push('UNKNOWN→ON: the refused retry logged ' + waitOn.marks().length + ' refusal line(s), expected exactly 1');
+      }
+      if (!never.threw) {
+        never.call(13);
+        for (let i = 0; i < 20 && never.timers.length; i++) never.fire();
+        if (never.inj.length) bad.push('NEVER: a tab was injected although the flag was never published: ' + js(never.inj));
+        if (never.made !== 6) bad.push('NEVER: the retry is not bounded — ' + never.made + ' timer(s) armed for one call (expected 6 and then give up)');
+      }
+      setTimeout(() => {
+        if (!off.threw && !off.lines.some(l => l.indexOf('[AC-SITE] bridge injected into tab 7') === 0)) {
+          bad.push('OFF: the accepted injection never reported itself ([AC-SITE] bridge injected into tab 7). Lines: ' + js(off.lines));
+        }
+        if (!on.threw) {
+          const site = on.lines.filter(l => l.indexOf('[AC-SITE]') === 0);
+          if (site.length) bad.push('ON: an [AC-SITE] injection line appeared although the option is on: ' + js(site));
+        }
+        check(CHECK, bad.length === 0, bad.length ? bad.join('; ')
+          : 'shipped _Zr run in a vm: ON / OFF / unknown→OFF / unknown→ON / never-published; bundle copy compared with the shipped file');
+      }, 150);
+    }
+  }
+}
+
+// ---------- B77. advOpts.noJsApi: the Advanced Options row renders a real checkbox, ticked only what the stored value says (2026-12-31) ----------
+// The switch is ONE row in Options → Advanced Options (file30 _Ls, the section _pa renders with
+// helpCtx=advOpts). What is asserted is the PRODUCED HTML, not a grep: the shipped _Ls generator
+// body is sliced out of file30.js and run in a vm with the shipped _re/_kf from file87.js and
+// the shipped Object.prototype.add/Symbol.iterator block from file67.js, so the row is rendered
+// exactly the way the settings page renders it. Three renders: advOpts.noJsApi true (ticked),
+// advOpts.noJsApi absent (the shipped default → unticked) and advOpts.noJsApi false (unticked);
+// the ticked and the unticked tag must DIFFER, otherwise the pin has no teeth. The label text
+// is asserted verbatim and the <h h=noJsApi></h> bubble must sit in the row (its text is B78).
+{
+  const bad = [];
+  const CHECK = 'advOpts.noJsApi (Disable page scripting): the Advanced Options row renders the checkbox and the exact label through the shipped _re, ticked only when advOpts.noJsApi says so, together with its help bubble (2026-12-31)';
+  const js = (v) => { try { return JSON.stringify(v); } catch (e) { return String(v); } };
+  const msg = (e) => String((e && e.message) || e);
+  const LABEL = 'Disable page scripting (JS API)';
+  const fnText = (src, name) => {
+    const key = 'function ' + name + '(';
+    const i = src.indexOf(key);
+    if (i < 0) return null;
+    const open = src.indexOf('{', i);
+    if (open < 0) return null;
+    const body = acBraceBlock(src, open);
+    if (body === null) return null;
+    return src.slice(i, open + 1 + body.length + 1);
+  };
+  const f30 = fs.readFileSync(path.join(MV3, 'file30.js'), 'utf8');
+  const f30C = acStripComments(f30);
+  const f87 = fs.readFileSync(path.join(MV3, 'file87.js'), 'utf8');
+  const f67 = fs.readFileSync(path.join(MV3, 'file67.js'), 'utf8');
+  if (!f30C.includes('_re("noJsApi",a.noJsApi,"hard")')) bad.push('file30.js: the row is not rendered by the shipped _re(name, value, "hard") helper bound to advOpts.noJsApi');
+  if (!f30C.includes('<h h=noJsApi></h>')) bad.push('file30.js: the row has no <h h=noJsApi></h> help bubble');
+  if (!f30C.includes('helpCtx=advOpts')) bad.push('file30.js: the Advanced Options section lost helpCtx=advOpts — <h h=noJsApi> would resolve against the wrong help map');
+  const at = f30.indexOf('_Ls=_we(');
+  const genAt = at < 0 ? -1 : f30.indexOf('function*', at);
+  const body = genAt < 0 ? null : acBraceBlock(f30, genAt);
+  const reSrc = fnText(f87, '_re');
+  const kfSrc = fnText(f87, '_kf');
+  const proto = acBraceBlock(f67, f67.indexOf('Object.defineProperties(Object.prototype,'));
+  const missing = [];
+  if (at < 0) missing.push('the _Ls=_we( anchor (file30.js)');
+  if (!body) missing.push('the _Ls generator body (file30.js)');
+  if (!reSrc) missing.push('_re (file87.js)');
+  if (!kfSrc) missing.push('_kf (file87.js)');
+  if (!proto) missing.push('the Object.prototype block (file67.js)');
+  if (missing.length) {
+    bad.push('could not extract ' + missing.join(', ') + ' — the extraction anchors of this pin moved');
+    check(CHECK, false, bad.join('; '));
+  } else {
+    // Renders the shipped _Ls for ONE advOpts value. The argument object is created INSIDE the
+    // vm realm (Object.prototype.add / Symbol.iterator only exist there, and the shipped _Ls
+    // merges its defaults with .add(), which iterates the argument).
+    const render = (advExpr, incog) => {
+      const rec = { threw: null, html: null, ctx: null };
+      const quiet = { log() {}, warn() {}, error() {}, info() {}, debug() {} };
+      const sb = {
+        console: quiet,
+        _re: null, _kf: null, _Ds: 'no', _1o: 'other', _Ti: 'any', _id: false,
+        _4a: { fileAcc: 'chrome://extensions', incogAcc: 'chrome://extensions' },
+        _Yk: { extension: { isAllowedIncognitoAccess: (cb) => { try { cb(!!incog); } catch (e) { rec.threw = 'isAllowedIncognitoAccess callback threw: ' + msg(e); } } } },
+      };
+      const ctx = vm.createContext(sb);
+      rec.ctx = ctx;
+      try {
+        vm.runInContext('Object.defineProperties(Object.prototype,{' + proto + '});', ctx);
+        vm.runInContext(reSrc + '\n' + kfSrc, ctx);
+      } catch (e) { rec.threw = 'the shipped helpers did not load: ' + msg(e); return rec; }
+      let g;
+      try { g = vm.runInContext('(function*(a){' + body + '})', ctx)(vm.runInContext(advExpr, ctx)); }
+      catch (e) { rec.threw = 'the _Ls generator threw on start: ' + msg(e); return rec; }
+      let it;
+      try { it = g.next(); } catch (e) { rec.threw = 'the _Ls generator threw: ' + msg(e); return rec; }
+      while (!it.done) {
+        const y = it.value;
+        if (typeof y !== 'function') { rec.threw = 'the _Ls generator yielded ' + js(y) + ' — this driver only understands callback yields'; return rec; }
+        let settled = null;
+        try { y((v) => { if (!settled) settled = { v: v }; }); }
+        catch (e) { if (!settled) settled = { err: e }; }
+        if (!settled) { rec.threw = 'a yield never called back — the row cannot be rendered'; return rec; }
+        if (settled.err) { rec.threw = 'the yielded call threw: ' + msg(settled.err); return rec; }
+        try { it = g.next(settled.v); } catch (e) { rec.threw = 'the _Ls generator threw after a yield: ' + msg(e); return rec; }
+      }
+      if (typeof it.value !== 'string') { rec.threw = '_Ls did not return HTML (got ' + js(it.value) + ')'; return rec; }
+      rec.html = it.value;
+      return rec;
+    };
+    const on = render('({"noJsApi":true})');
+    const absent = render('({})');
+    const off = render('({"noJsApi":false})');
+    if (on.threw) bad.push('noJsApi=true render: ' + on.threw);
+    if (absent.threw) bad.push('noJsApi absent (the shipped default) render: ' + absent.threw);
+    if (off.threw) bad.push('noJsApi=false render: ' + off.threw);
+    const tagOf = (html) => { const m = /<input type=checkbox name="noJsApi"[^>]*>/.exec(html || ''); return m ? m[0] : null; };
+    const countOf = (html) => ((html || '').match(/<input type=checkbox name="noJsApi"/g) || []).length;
+    const labelRe = new RegExp('<label><input type=checkbox name="noJsApi"[^>]*>' + LABEL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '</label>');
+    if (!on.threw) {
+      if (countOf(on.html) !== 1) bad.push('noJsApi=true render: expected exactly one name="noJsApi" checkbox in the produced HTML, found ' + countOf(on.html));
+      if (!on.html.includes(LABEL)) bad.push('noJsApi=true render: the label ' + js(LABEL) + ' is missing from the section');
+      const t = tagOf(on.html);
+      if (!t) bad.push('noJsApi=true render: no <input type=checkbox name="noJsApi"> element — the row does not render at all');
+      else {
+        if (!/\bchecked\b/.test(t)) bad.push('noJsApi=true render: the checkbox is not ticked: ' + t);
+        if (!labelRe.test(on.html)) bad.push('noJsApi=true render: the checkbox and the exact label text are not wrapped in one <label>…</label>: ' + t);
+        const direct = vm.runInContext('_re("noJsApi", true, "hard")', on.ctx);
+        if (direct !== t) bad.push('noJsApi=true render: the row is not produced by the shipped _re helper (the real helper renders ' + js(direct) + ', the row has ' + js(t) + ')');
+      }
+      if (!/<h h=noJsApi><\/h>/.test(on.html)) bad.push('noJsApi=true render: the <h h=noJsApi></h> help bubble is missing from the row');
+    }
+    [absent, off].forEach((rec, i) => {
+      if (rec.threw) return;
+      const what = i === 0 ? 'noJsApi absent (the shipped default)' : 'noJsApi=false';
+      if (countOf(rec.html) !== 1) bad.push(what + ' render: expected exactly one name="noJsApi" checkbox, found ' + countOf(rec.html) + ' — the row must stay visible, unticked');
+      if (!rec.html.includes(LABEL)) bad.push(what + ' render: the label text vanished together with the flag');
+      if (!/<h h=noJsApi><\/h>/.test(rec.html)) bad.push(what + ' render: the help bubble is gone when the option is off');
+      const t = tagOf(rec.html);
+      if (t && /\bchecked\b/.test(t)) bad.push(what + ' render: the checkbox is ticked although advOpts.noJsApi is not on — the row ignores the stored value: ' + t);
+    });
+    if (!on.threw && !absent.threw && tagOf(on.html) === tagOf(absent.html)) bad.push('the ticked render and the unticked render produced an IDENTICAL checkbox tag — this pin cannot see the stored value at all');
+    if (!on.threw && !off.threw && tagOf(on.html) === tagOf(off.html)) bad.push('the noJsApi=true and noJsApi=false renders produced an IDENTICAL checkbox tag — the value is not threaded to _re');
+    check(CHECK, bad.length === 0, bad.length ? bad.join('; ')
+      : 'shipped _Ls run in a vm (helpers _re/_kf and Object.prototype.add from the shipped files): 3 renders, tag + label + help bubble asserted');
+  }
+}
+
+// ---------- B78. advOpts.noJsApi: the help bubble text exists and states the reload rule (2026-12-31) ----------
+// The row is only usable if its <h h=noJsApi> bubble explains the switch, and the reload rule is
+// the part nobody can guess: an already-open tab keeps whatever bridge it already has, so the
+// option is documented as taking effect AFTER a reload — of the tab, not of the extension.
+// This is a TEXT pin: a help string has no behaviour to run, so the entry is read out of the
+// shipped file65 advOpts help map (the section the bubble resolves against, not anywhere in the
+// file) and every claim the option makes must appear in it. Dead-domain wording is a FAIL too
+// (AGENTS.md rule 7: only the mirror is citable).
+{
+  const bad = [];
+  const js = (v) => { try { return JSON.stringify(v); } catch (e) { return String(v); } };
+  const f65 = fs.readFileSync(path.join(MV3, 'file65.js'), 'utf8');
+  const at = f65.indexOf('advOpts:{');
+  if (at < 0) bad.push('file65.js: the advOpts help map is gone — every <h h=…> bubble of Advanced Options would be empty');
+  else {
+    const map = acBraceBlock(f65, at + 'advOpts:'.length);
+    if (map === null) bad.push('file65.js: the braces of the advOpts help map never balance — the map cannot be read');
+    else {
+      const m = /noJsApi\s*:\s*"((?:\\.|[^"\\])*)"/.exec(map);
+      if (!m) bad.push('file65.js: the advOpts help map has no noJsApi entry — the <h h=noJsApi></h> bubble of the new row would render empty');
+      else {
+        const raw = m[1], txt = raw.replace(/<br\s*\/?>/gi, ' ').replace(/\\n/g, ' ').replace(/\s+/g, ' ').toLowerCase();
+        if (raw.replace(/\\n|\s/g, '').length < 200) bad.push('file65.js: the noJsApi help entry is ' + raw.length + ' chars of prose — too short to explain the switch');
+        [['what it turns off (no page code)', 'no code'],
+         ['that it is about web pages', 'web'],
+         ['the Run script action', 'run script'],
+         ['ACtl.runInPageCtx', 'runinpagectx'],
+         ['MAIN-world injection', 'main world'],
+         ['the page-side bridge', 'page-side'],
+         ['the site bridge', 'site bridge'],
+         ['hotkeys keep working', 'hotkey'],
+         ['mouse gestures keep working', 'gesture'],
+         ['toolbar buttons keep working', 'toolbar button'],
+         ['the native component keeps working', 'native component'],
+         ['the settings page keeps working', 'settings page'],
+         ['that already open tabs are not reloaded', 'not reloaded'],
+         ['that every tab must be reloaded', 'reload every tab'],
+         ['the same rule after turning it OFF', 'turning it off'],
+        ].forEach((p) => { if (txt.indexOf(p[1]) < 0) bad.push('file65.js: the noJsApi help text does not state ' + p[0] + ' (no ' + js(p[1]) + ' in it)'); });
+        if (/autocontrol\.app/.test(raw)) bad.push('file65.js: the noJsApi help text cites the dead original domain (AGENTS.md rule 7 — the mirror only)');
+      }
+    }
+  }
+  note('B78 is a TEXT pin (no behaviour to run): the help bubble is opened by the settings-page UI (file75 _Ak/_ff), so what a real click on the info bubble shows is verified in the live run only',
+    'the entry is asserted to sit inside the shipped advOpts help map, which is what <h h=noJsApi> in the advOpts section resolves against');
+  check('advOpts.noJsApi (Disable page scripting): the advOpts help map carries the noJsApi entry and it states what stops, what keeps working and that every tab must be reloaded (2026-12-31)',
+    bad.length === 0, bad.length ? bad.join('; ') : 'entry read out of the file65 advOpts map and checked line by line');
+}
+
+// ---------- B79. advOpts.noJsApi: the prelude injection helpers decide through the worker gate (2026-12-31) ----------
+// B74 gates the WORKER-side runtime-message cases. The three helpers of sw_prelude.js
+// (the __acExecScriptFile / __acInjectCode pair and the chrome.tabs.insertCSS shim) call
+// chrome.scripting directly and were measured (2026-12-31, Test/ac_asifunfixed_test.js
+// arm W) to be the page-injection paths the option could not see: with the option ON a
+// web page still received file43.js (file70 _wj → chrome.tabs.executeScript →
+// __acExecScriptFile) and no refusal marker was printed. The fix: sw.js publishes the
+// three read-only accessors of the gate block on the worker global BEFORE importScripts,
+// and every one of the three helpers asks __acJsApiGuardInject (sw_prelude) BEFORE it
+// touches chrome.scripting — known-OFF fast path (one boolean call), queued while the
+// advOpts read is pending (replayed, never run blind), own-origin exemption only through
+// the worker's own chrome.tabs.get, ONE marker line per refusal.
+// WHAT RUNS (not grepped): the shipped gate functions sliced out of sw.js and the shipped
+// guard/helpers extracted out of sw_prelude.js, executed in a vm against stub chrome.*
+// (the B74 pattern). MEASURED: zero chrome calls for a web page with the option on,
+// exactly one marker line and exactly one caller answer per refusal, the own popup tab
+// still injectable, another extension's tab NOT exempt, correct files/code/args with the
+// option off, zero chrome.tabs.get for a known-off burst, and no injection and no answer
+// for a call that arrives before the flag is known (then replayed on release).
+// The stubs answer through a synchronous thenable, so every scenario is fully synchronous.
+// The sandbox publishes the accessors itself (harness-authored lines) — the behavioural
+// groups are therefore about the gate and the helpers; WHETHER sw.js performs the publish
+// and where (after __acIsOwnExtensionTab, before importScripts) is the wiring group.
+{
+  const GROUPS = ['refusal', 'ownExempt', 'negativeControl', 'unknown', 'fastPath', 'wiring'];
+  const SHA = (s) => require('crypto').createHash('sha256').update(s).digest('hex').toUpperCase();
+  const js = (v) => { try { return JSON.stringify(v); } catch (e) { return String(v); } };
+  const dense = (s) => acStripComments(s).replace(/\s+/g, '');
+  const cnt = (h, n) => h.split(n).length - 1;
+  const ID = 'lkaihdpfpifdlgoapbfocpmekbokmcfd';       // chrome.runtime.id in this sandbox
+  const OTHER_ID = 'fffbfhabnlmdklncahofcbbdjljkdcjn'; // another extension — must NOT be exempt
+  const MARK = '[AC-MV3] JS API disabled by option — refused ';
+  const F_SW = path.join(MV3, 'sw.js');
+  const F_PRE = path.join(MV3, 'sw_prelude.js');
+  const swText0 = fs.readFileSync(F_SW, 'utf8');
+  const pre0 = fs.readFileSync(F_PRE, 'utf8');
+  const fnSrc = (src, name) => {
+    const key = 'function ' + name + '(';
+    const i = src.indexOf(key);
+    if (i < 0) return null;
+    const open = src.indexOf('{', i);
+    if (open < 0) return null;
+    const body = acBraceBlock(src, open);
+    if (body === null) return null;
+    return src.slice(i, open + 1 + body.length + 1);
+  };
+  // The three gated entry points, spelled exactly as shipped (the decline form is part of
+  // the anchor: each refusal answers its caller through it, once, and nothing else).
+  const GUARD_CALLS = [
+    ['execScriptFile', '__acJsApiGuardInject(tabId, "execScriptFile", __acRunFile, () => { if (cb) cb(null); })'],
+    ['injectCode', '__acJsApiGuardInject(tabId, "injectCode", __acRunInject, () => { cb && cb(null); })'],
+    ['insertCSSFile', '__acJsApiGuardInject(tabId, "insertCSSFile", __acRunCss, () => { if (cb) cb(); })'],
+  ];
+
+  const assess = (swText, preText) => {
+    const g = {};
+    GROUPS.forEach((k) => { g[k] = []; });
+    const swC2 = acStripComments(swText);
+    const preC2 = acStripComments(preText);
+    const dPre = dense(preText);
+    const dSw = dense(swText);
+
+    // ---------- wiring (static, shipped source) ----------
+    const ownAt = swC2.indexOf('function __acIsOwnExtensionTab(');
+    const ownFnSrc = ownAt < 0 ? null : fnSrc(swC2, '__acIsOwnExtensionTab');
+    const pubAt = swC2.indexOf('self.__acJsApiKnownOff = __acJsApiKnownOff;');
+    const impAt = swC2.indexOf('importScripts("sw_core_bundle.js")');
+    const PUB_RUN = 'self.__acJsApiKnownOff=__acJsApiKnownOff;self.__acIsOwnExtensionTab=__acIsOwnExtensionTab;self.__acJsApiGate=__acJsApiGate;';
+    if (cnt(dSw, PUB_RUN) !== 1) {
+      g.wiring.push('sw.js does not publish the three read-only accessors of the gate block on the worker global (self.__acJsApiKnownOff / self.__acIsOwnExtensionTab / self.__acJsApiGate, in this order, as one block) — the prelude helpers would decide nothing and the option could be bypassed again (measured 2026-12-31, arm W)');
+    } else {
+      if (ownFnSrc && pubAt >= 0 && pubAt < ownAt + ownFnSrc.length) g.wiring.push('the publish lines sit BEFORE the definition of __acIsOwnExtensionTab they publish — the assignment would run on an undefined binding');
+      if (impAt >= 0 && pubAt >= 0 && pubAt > impAt) g.wiring.push('the publish lines are AFTER importScripts("sw_core_bundle.js") — a helper could run before the accessors exist and the guard would fail open');
+    }
+    if (cnt(preC2, 'function __acJsApiGuardInject(') !== 1) {
+      g.wiring.push('the prelude guard __acJsApiGuardInject is missing or duplicated — rewrite this pin');
+    } else if (cnt(dPre, '!=="function")returnfalse;') !== 1) {
+      g.wiring.push('the prelude guard lost its fail-open answer (accessors absent → inject as before) — the standalone harnesses that do not boot sw.js (B46/B74) could not inject any more');
+    }
+    GUARD_CALLS.forEach((p) => {
+      if (cnt(preC2, p[1]) !== 1) g.wiring.push('the prelude lost the gated call of path "' + p[0] + '" (guard call with its decline form): ' + js(p[1]));
+    });
+    const eshAt = preC2.indexOf('if (!chrome.tabs.executeScript) {');
+    const ishAt = preC2.indexOf('if (!chrome.tabs.insertCSS) {');
+    if (eshAt < 0 || ishAt < 0) {
+      g.wiring.push('one of the chrome.tabs shims of the prelude is gone (executeScript/insertCSS) — rewrite this pin');
+    } else {
+      const region = preC2.slice(eshAt, ishAt);
+      if (!region.includes('__acExecScriptFile(') || !region.includes('__acInjectCode(')) {
+        g.wiring.push('the chrome.tabs.executeScript shim no longer delegates to the two gated helpers — a shim that injects on its own would bypass the gate');
+      }
+    }
+
+    // ---------- extraction: the shipped bytes that will actually run ----------
+    const gateStart = swC2.indexOf('let AC_NOJS_API = false;');
+    const guard = fnSrc(preText, '__acJsApiGuardInject');
+    const efSrc = fnSrc(preText, '__acExecScriptFile');
+    const icSrc = fnSrc(preText, '__acInjectCode');
+    const cssAnchor = 'if (!chrome.tabs.insertCSS) {';
+    const cssAt = preText.indexOf(cssAnchor);
+    const cssBody = cssAt < 0 ? null : acBraceBlock(preText, cssAt + cssAnchor.length - 1);
+    const missing = [];
+    if (gateStart < 0 || ownAt < 0 || !ownFnSrc) missing.push('the gate block (sw.js)');
+    if (!guard) missing.push('__acJsApiGuardInject');
+    if (!efSrc) missing.push('__acExecScriptFile');
+    if (!icSrc) missing.push('__acInjectCode');
+    if (cssBody === null) missing.push('the chrome.tabs.insertCSS shim');
+    if (missing.length) {
+      g.wiring.push('could not extract ' + missing.join(', ') + ' — the extraction anchors of this pin moved');
+      return g;
+    }
+    const gateSrc = swC2.slice(gateStart, ownAt + ownFnSrc.length);
+
+    const mk = () => {
+      const rec = { threw: null, log: [], ans: [], scriptCalls: [], cssCalls: [], usCalls: [], getCalls: [], timers: [], tabs: {}, self: {} };
+      function sink() { rec.log.push(Array.prototype.slice.call(arguments).map(String).join(' ')); }
+      // A thenable that invokes then() SYNCHRONOUSLY — the helper chains (.then/.catch)
+      // complete inside the drive, so every scenario is checkable without timers.
+      const ok = (v) => ({ then(f) { try { f(v); } catch (x) {} return this; }, catch() { return this; } });
+      const sb = {};
+      sb.console = { log: sink, warn: sink, error: sink, info: sink, debug: sink };
+      sb.self = rec.self;
+      sb.setTimeout = (fn, ms) => { rec.timers.push(ms); return rec.timers.length; }; // recorded, never fired
+      sb.clearTimeout = () => {};
+      sb.__acNotifyProtected = () => { rec.log.push('notifyProtected'); };
+      sb.__acIsProtectedPage = () => false;
+      sb.__acUsFailed = false;
+      sb.rec = rec;
+      sb.chrome = {};
+      sb.chrome.runtime = { id: ID, lastError: null };
+      sb.chrome.tabs = { get: (id, cb) => { rec.getCalls.push(id); cb(rec.tabs[id] || null); } }; // the WORKER's own lookup, COUNTED
+      sb.chrome.scripting = {
+        executeScript: (o) => { rec.scriptCalls.push(o); return ok([{ result: { ok: 1 } }]); },
+        insertCSS: (o) => { rec.cssCalls.push(o); return ok([]); },
+      };
+      sb.chrome.userScripts = { execute: (o) => { rec.usCalls.push(o); return ok([{ result: { ok: 1 } }]); } };
+      const ctx = vm.createContext(sb);
+      const src = [
+        gateSrc,
+        // harness-authored publish (wiring pins the shipped one): the behavioural groups
+        // must not collapse when the sw.js publish block is edited.
+        'self.__acJsApiKnownOff = __acJsApiKnownOff;',
+        'self.__acIsOwnExtensionTab = __acIsOwnExtensionTab;',
+        'self.__acJsApiGate = __acJsApiGate;',
+        guard, efSrc, icSrc,
+        cssAnchor + cssBody + '}',
+        'var __ef = function (t, d, tag) { return __acExecScriptFile(t, d, function (r) { rec.ans.push([tag, r === undefined ? "UNANSWERED" : r]); }); };',
+        'var __ic = function (t, c, d, tag) { return __acInjectCode(t, c, d, function (r) { rec.ans.push([tag, r === undefined ? "UNANSWERED" : r]); }); };',
+        'var __css = function (t, d, tag) { return chrome.tabs.insertCSS(t, d, function () { rec.ans.push([tag, "CSS-ANSWERED"]); }); };',
+      ].join('\n;\n');
+      try { vm.runInContext(src, ctx, { filename: 'B79-shipped' }); }
+      catch (e) { rec.threw = 'the extracted shipped code did not run: ' + ((e && e.message) || e); }
+      rec.ctx = ctx;
+      return rec;
+    };
+    const drive = (rec, arr, code) => {
+      try { return vm.runInContext(code, rec.ctx); }
+      catch (e) { arr.push('drive threw (' + code.slice(0, 40) + '…): ' + ((e && e.message) || e)); return undefined; }
+    };
+    const markers = (rec) => rec.log.filter((l) => l.indexOf(MARK) === 0);
+    const countMark = (rec, p) => markers(rec).filter((l) => l === MARK + p).length;
+    const ansOf = (rec, tag) => { const hit = rec.ans.filter((a) => a[0] === tag); return hit.length ? hit[0][1] : undefined; };
+    const ansCount = (rec, tag) => rec.ans.filter((a) => a[0] === tag).length;
+    const webTab = (id) => 'rec.tabs[' + id + ']={url:"https://example.org/"};';
+
+    // ---- (A) flag ON, WEB targets: nothing reaches chrome.*, one marker + one answer per refusal ----
+    const A = mk();
+    if (A.threw) g.refusal.push(A.threw);
+    else {
+      drive(A, g.refusal, '__acSetNoJsApi(true);');
+      drive(A, g.refusal, webTab(5) + '__ef(5,{file:"file43.js"},1);__ef(5,{file:"file43.js"},2);');
+      drive(A, g.refusal, webTab(6) + '__ic(6,"1+1",{},3);');
+      drive(A, g.refusal, webTab(7) + '__css(7,{file:"a.css"},4);');
+      const web = [5, 6, 7];
+      if (A.scriptCalls.some((c) => c.target && web.indexOf(c.target.tabId) >= 0)) g.refusal.push('ON: chrome.scripting.executeScript ran for a web page: ' + js(A.scriptCalls));
+      if (A.usCalls.some((c) => c.target && web.indexOf(c.target.tabId) >= 0)) g.refusal.push('ON: chrome.userScripts.execute ran for a web page: ' + js(A.usCalls));
+      if (A.cssCalls.some((c) => c.target && web.indexOf(c.target.tabId) >= 0)) g.refusal.push('ON: chrome.scripting.insertCSS ran for a web page: ' + js(A.cssCalls));
+      if (markers(A).length !== 4) g.refusal.push('ON: expected exactly 4 marker lines (2 execScriptFile + 1 injectCode + 1 insertCSSFile), got ' + js(markers(A)));
+      [['execScriptFile', 2], ['injectCode', 1], ['insertCSSFile', 1]].forEach((p) => {
+        if (countMark(A, p[0]) !== p[1]) g.refusal.push('ON: path ' + p[0] + ' logged ' + countMark(A, p[0]) + ' marker line(s), expected exactly ' + p[1]);
+      });
+      [[1, 'execScriptFile'], [2, 'execScriptFile'], [3, 'injectCode']].forEach((p) => {
+        if (ansCount(A, p[0]) !== 1) g.refusal.push('ON: ' + p[1] + ' tag=' + p[0] + ' answered ' + ansCount(A, p[0]) + ' time(s), expected exactly ONE refusal answer');
+        else if (ansOf(A, p[0]) !== null) g.refusal.push('ON: ' + p[1] + ' tag=' + p[0] + ' refused with ' + js(ansOf(A, p[0])) + ', expected the callback failure answer (null)');
+      });
+      if (ansCount(A, 4) !== 1 || ansOf(A, 4) !== 'CSS-ANSWERED') g.refusal.push('ON: the refused chrome.tabs.insertCSS did not answer its callback exactly once (count ' + ansCount(A, 4) + ', answer ' + js(ansOf(A, 4)) + ')');
+      if (A.getCalls.join(',') !== '5,5,6,7') g.refusal.push('ON: expected exactly one own-origin chrome.tabs.get per guarded call ([5,5,6,7]), got ' + js(A.getCalls));
+      if (markers(A).some((l) => /undefined|null|\s$/.test(l.slice(MARK.length)))) g.refusal.push('ON: a refusal marker carries no clean path name: ' + js(markers(A)));
+    }
+
+    // ---- (B) flag ON, OWN extension document: still injectable, no refusal ----
+    const B = mk();
+    if (B.threw) g.ownExempt.push(B.threw);
+    else {
+      drive(B, g.ownExempt, '__acSetNoJsApi(true);');
+      drive(B, g.ownExempt, 'rec.tabs[9]={url:"chrome-extension://' + ID + '/file71.html?runId=1"};__ef(9,{file:"file43.js"},1);__ic(9,"1+1",{},2);__css(9,{file:"a.css"},3);');
+      if (B.scriptCalls.filter((c) => c.target && c.target.tabId === 9).length !== 1) g.ownExempt.push('ON: the own popup document was not injected exactly once through chrome.scripting.executeScript: ' + js(B.scriptCalls));
+      if (B.usCalls.filter((c) => c.target && c.target.tabId === 9).length !== 1) g.ownExempt.push('ON: the own popup document did not get its userScripts injection: ' + js(B.usCalls));
+      if (B.cssCalls.filter((c) => c.target && c.target.tabId === 9).length !== 1) g.ownExempt.push('ON: the own popup document did not get its insertCSS: ' + js(B.cssCalls));
+      if (markers(B).length) g.ownExempt.push('ON: an own-origin injection was refused (markers ' + js(markers(B)) + ') — the settings popup would stop working');
+      if (!Array.isArray(ansOf(B, 1)) || !ansOf(B, 1).length) g.ownExempt.push('ON: the own-tab execScriptFile was not answered with the injection result: ' + js(ansOf(B, 1)));
+      if (!Array.isArray(ansOf(B, 2)) || !ansOf(B, 2).length) g.ownExempt.push('ON: the own-tab injectCode was not answered with the injection result: ' + js(ansOf(B, 2)));
+      if (ansOf(B, 3) !== 'CSS-ANSWERED') g.ownExempt.push('ON: the own-tab insertCSS was not answered: ' + js(ansOf(B, 3)));
+      // (no chrome.tabs.get counting here: the one-question-per-call sequence is pinned in
+      // the refusal group, where the guard itself is the subject of the mutations)
+    }
+    // another extension's page is NOT own (the id is compared, not the scheme). This is a
+    // REFUSAL-path assertion: it goes through the very mechanism the refusals above test,
+    // so it lives in the refusal group (ownExempt stays reserved for the own-tab case).
+    const B2 = mk();
+    if (B2.threw) g.refusal.push(B2.threw);
+    else {
+      drive(B2, g.refusal, '__acSetNoJsApi(true);');
+      drive(B2, g.refusal, 'rec.tabs[13]={url:"chrome-extension://' + OTHER_ID + '/file71.html"};__ef(13,{file:"f.js"},1);');
+      if (B2.scriptCalls.length) g.refusal.push('ON: a page of ANOTHER extension was injected: ' + js(B2.scriptCalls) + ' — own-origin exemption must compare chrome.runtime.id, not the scheme');
+      if (countMark(B2, 'execScriptFile') !== 1) g.refusal.push('ON: the other-extension tab was not refused with its marker line');
+      if (ansCount(B2, 1) !== 1 || ansOf(B2, 1) !== null) g.refusal.push('ON: the refused other-extension-tab call did not answer exactly once with null');
+    }
+
+    // ---- (C) flag OFF: injections run with the right files/code/args (negative control) ----
+    const C = mk();
+    if (C.threw) g.negativeControl.push(C.threw);
+    else {
+      drive(C, g.negativeControl, '__acSetNoJsApi(false);');
+      drive(C, g.negativeControl, webTab(5) + '__ef(5,{file:"file43.js",allFrames:true,runAt:"document_start"},1);');
+      drive(C, g.negativeControl, '__ef(5,{file:"f2.js"},2);');
+      drive(C, g.negativeControl, '__ic(5,"1+1",{},3);');
+      drive(C, g.negativeControl, 'chrome.userScripts=undefined;__ic(5,"2+2",{},4);');
+      drive(C, g.negativeControl, '__css(5,{file:"a.css"},5);');
+      if (C.scriptCalls.length !== 3) g.negativeControl.push('OFF: expected 3 chrome.scripting.executeScript calls (2 files + 1 eval fallback), got ' + C.scriptCalls.length + ': ' + js(C.scriptCalls));
+      else {
+        const c0 = C.scriptCalls[0];
+        if (!c0.files || c0.files.join(',') !== 'file43.js') g.negativeControl.push('OFF: execScriptFile injected files ' + js(c0.files) + ', expected ["file43.js"]');
+        if (!c0.target || c0.target.tabId !== 5 || c0.target.allFrames !== true) g.negativeControl.push('OFF: execScriptFile lost the target: ' + js(c0.target));
+        if (c0.injectImmediately !== true) g.negativeControl.push('OFF: runAt "document_start" no longer maps to injectImmediately');
+        const c1 = C.scriptCalls[1];
+        if (!c1.files || c1.files.join(',') !== 'f2.js') g.negativeControl.push('OFF: the second execScriptFile injected files ' + js(c1.files));
+        if (c1.injectImmediately !== false) g.negativeControl.push('OFF: injectImmediately is set without runAt document_start');
+        const c2 = C.scriptCalls[2];
+        if (!c2.args || c2.args.join('|') !== '2+2') g.negativeControl.push('OFF: the MAIN-world eval fallback lost the code (args ' + js(c2.args) + ')');
+        if (c2.world !== 'MAIN') g.negativeControl.push('OFF: the eval fallback does not run in the MAIN world');
+      }
+      if (C.usCalls.length !== 1 || !C.usCalls[0].js || C.usCalls[0].js[0].code !== '1+1') g.negativeControl.push('OFF: the userScripts path lost the injected code: ' + js(C.usCalls));
+      if (!C.cssCalls.length || !C.cssCalls[0].files || C.cssCalls[0].files.join(',') !== 'a.css') g.negativeControl.push('OFF: chrome.tabs.insertCSS did not forward the stylesheet: ' + js(C.cssCalls));
+      if (ansCount(C, 1) !== 1 || !Array.isArray(ansOf(C, 1))) g.negativeControl.push('OFF: execScriptFile was not answered with the results array');
+      if (ansCount(C, 2) !== 1 || !Array.isArray(ansOf(C, 2))) g.negativeControl.push('OFF: the second execScriptFile was not answered with the results array');
+      if (ansCount(C, 3) !== 1 || !Array.isArray(ansOf(C, 3))) g.negativeControl.push('OFF: injectCode was not answered with the results array');
+      if (ansCount(C, 4) !== 1 || !Array.isArray(ansOf(C, 4))) g.negativeControl.push('OFF: the eval-fallback injectCode was not answered');
+      if (ansOf(C, 5) !== 'CSS-ANSWERED') g.negativeControl.push('OFF: the insertCSS callback was not answered');
+      if (markers(C).length) g.negativeControl.push('OFF: a refusal marker was logged although the option is off: ' + js(markers(C)));
+    }
+
+    // ---- (D) flag OFF burst: the hot path pays NOTHING for the option ----
+    const D = mk();
+    if (D.threw) g.fastPath.push(D.threw);
+    else {
+      drive(D, g.fastPath, '__acSetNoJsApi(false);');
+      drive(D, g.fastPath, webTab(5) + 'for (let i = 0; i < 10; i++) __ef(5,{file:"file43.js"},100+i);for (let i = 0; i < 8; i++) __ic(5,"1+1",{},200+i);for (let i = 0; i < 6; i++) __css(5,{file:"a.css"},300+i);');
+      if (D.scriptCalls.length !== 10) g.fastPath.push('OFF burst: expected 10 executeScript calls, got ' + D.scriptCalls.length);
+      if (D.usCalls.length !== 8) g.fastPath.push('OFF burst: expected 8 userScripts calls, got ' + D.usCalls.length);
+      if (D.cssCalls.length !== 6) g.fastPath.push('OFF burst: expected 6 insertCSS calls, got ' + D.cssCalls.length);
+      let miss = 0;
+      for (let i = 0; i < 10; i++) { if (ansCount(D, 100 + i) !== 1 || !Array.isArray(ansOf(D, 100 + i))) miss++; }
+      for (let i = 0; i < 8; i++) { if (ansCount(D, 200 + i) !== 1 || !Array.isArray(ansOf(D, 200 + i))) miss++; }
+      for (let i = 0; i < 6; i++) { if (ansOf(D, 300 + i) !== 'CSS-ANSWERED') miss++; }
+      if (miss) g.fastPath.push('OFF burst: ' + miss + ' of 24 calls were not answered correctly — the fast path drops injections');
+      if (D.getCalls.length) g.fastPath.push('OFF burst: the option is OFF (shipped default) and the helpers still asked chrome.tabs.get ' + D.getCalls.length + ' time(s) (' + js(D.getCalls) + ') — every trigger action and the hover probe would pay a round trip for a switch that is off');
+      if (markers(D).length) g.fastPath.push('OFF burst: a marker was logged with the option off: ' + js(markers(D)));
+    }
+
+    // ---- (E) flag still unknown: no blind inject, replay on release ----
+    const E = mk();
+    if (E.threw) g.unknown.push(E.threw);
+    else {
+      drive(E, g.unknown, webTab(5) + '__ef(5,{file:"f1.js"},1);__ef(5,{file:"f2.js"},2);');
+      drive(E, g.unknown, webTab(6) + '__ic(6,"1+1",{},3);');
+      drive(E, g.unknown, webTab(7) + '__css(7,{file:"a.css"},4);');
+      if (E.scriptCalls.length || E.usCalls.length || E.cssCalls.length) g.unknown.push('flag UNKNOWN: ' + E.scriptCalls.length + ' executeScript + ' + E.usCalls.length + ' userScripts + ' + E.cssCalls.length + ' insertCSS ran BEFORE the advOpts read resolved — a page could get code while the option is still undecided');
+      if (E.ans.length) g.unknown.push('flag UNKNOWN: a call answered before the flag was known: ' + js(E.ans));
+      if (markers(E).length) g.unknown.push('flag UNKNOWN: a refusal was logged before the flag was known: ' + js(markers(E)));
+      drive(E, g.unknown, '__acSetNoJsApi(false);'); // released as OFF → the queued calls must RUN
+      if (E.scriptCalls.filter((c) => c.target && c.target.tabId === 5).length !== 2) g.unknown.push('flag UNKNOWN: the replay did not run the two queued execScriptFile calls: ' + js(E.scriptCalls));
+      if (E.usCalls.filter((c) => c.target && c.target.tabId === 6).length !== 1) g.unknown.push('flag UNKNOWN: the queued injectCode was not replayed: ' + js(E.usCalls));
+      if (E.cssCalls.filter((c) => c.target && c.target.tabId === 7).length !== 1) g.unknown.push('flag UNKNOWN: the queued insertCSS was not replayed: ' + js(E.cssCalls));
+      [1, 2, 3].forEach((t) => { if (ansCount(E, t) !== 1 || !Array.isArray(ansOf(E, t))) g.unknown.push('flag UNKNOWN: the replayed call tag=' + t + ' never answered'); });
+      if (ansOf(E, 4) !== 'CSS-ANSWERED') g.unknown.push('flag UNKNOWN: the replayed insertCSS never answered its callback');
+      if (markers(E).length) g.unknown.push('flag UNKNOWN: the replay logged a refusal although the flag resolved to OFF: ' + js(markers(E)));
+    }
+    return g;
+  };
+
+  const before = { sw: SHA(swText0), pre: SHA(pre0) };
+  const base = assess(swText0, pre0);
+  const failing = (r) => GROUPS.filter((k) => r[k].length);
+
+  // ---- the in-process mutation proof (reads mv3-build/sw.js + sw_prelude.js, never writes) ----
+  const mBad = [];
+  const MUT = [
+    // THE shipped defect, per helper: the guard call removed from one entry point. It is
+    // visible to refusal AND unknown by design — the guard is also what keeps an undecided
+    // call from running — and the table says so instead of hiding it (the B73 precedent).
+    { name: 'execScriptFile-guard-call-disabled', f: 'pre', expect: ['refusal', 'unknown'],
+      pairs: [['__acJsApiGuardInject(tabId, "execScriptFile", __acRunFile, () => { if (cb) cb(null); })', 'false && __acJsApiGuardInject(tabId, "execScriptFile", __acRunFile, () => { if (cb) cb(null); })']] },
+    { name: 'injectCode-guard-call-disabled', f: 'pre', expect: ['refusal', 'unknown'],
+      pairs: [['__acJsApiGuardInject(tabId, "injectCode", __acRunInject, () => { cb && cb(null); })', 'false && __acJsApiGuardInject(tabId, "injectCode", __acRunInject, () => { cb && cb(null); })']] },
+    { name: 'insertCSS-guard-call-disabled', f: 'pre', expect: ['refusal', 'unknown'],
+      pairs: [['__acJsApiGuardInject(tabId, "insertCSSFile", __acRunCss, () => { if (cb) cb(); })', 'false && __acJsApiGuardInject(tabId, "insertCSSFile", __acRunCss, () => { if (cb) cb(); })']] },
+    // one regression per remaining group, each visible to exactly its own group
+    { name: 'gate-stops-refusing-when-on', f: 'sw', expect: ['refusal'],
+      pairs: [['if (AC_NOJS_API) {', 'if (false && AC_NOJS_API) {']] },
+    { name: 'refusal-marker-text-changed', f: 'sw', expect: ['refusal'],
+      pairs: [['const AC_NOJS_API_MARK = "[AC-MV3] JS API disabled by option — refused ";', 'const AC_NOJS_API_MARK = "[AC-MV3] JS API switched off by setting ";']] },
+    { name: 'execScriptFile-injects-no-file', f: 'pre', expect: ['negativeControl'],
+      pairs: [['files: [details.file],', 'files: [],']] },
+    { name: 'injectCode-eval-fallback-loses-the-code', f: 'pre', expect: ['negativeControl'],
+      pairs: [['args: [code]', 'args: []']] },
+    { name: 'injectCode-userScripts-loses-the-code', f: 'pre', expect: ['negativeControl'],
+      pairs: [['js: [{ code }],', 'js: [{ code: "" }],']] },
+    { name: 'own-tab-no-longer-exempt', f: 'pre', expect: ['ownExempt'],
+      pairs: [['if (isOwn) { try { proceed(); } catch (e) {} return; }', 'if (false && isOwn) { try { proceed(); } catch (e) {} return; }']] },
+    { name: 'unknown-state-injects-blind', f: 'sw', expect: ['unknown'],
+      pairs: [['if (__acJsApiBuf.length < __AC_JSAPI_BUF_MAX) { __acJsApiBuf.push(defer); return true; }', 'if (__acJsApiBuf.length < __AC_JSAPI_BUF_MAX) { __acJsApiBuf.push(defer); return false; }']] },
+    { name: 'replay-never-runs', f: 'sw', expect: ['unknown'],
+      pairs: [['const buf = __acJsApiBuf.splice(0, __acJsApiBuf.length);', 'const buf = __acJsApiBuf.splice(0, 0);']] },
+    // the fast path is a PAIR: removing only the helper-side check is invisible (the guard
+    // short-circuits itself), removing only the guard check is invisible (the helpers
+    // short-circuit) — both together is what makes a known-off burst pay a tabs.get.
+    { name: 'known-off-fast-path-removed', f: 'pre', expect: ['fastPath'],
+      pairs: [['if (g.__acJsApiKnownOff()) return false;', 'if (false && g.__acJsApiKnownOff()) return false;'],
+              ['!gEF.__acJsApiKnownOff() &&', ''], ['!gIC.__acJsApiKnownOff() &&', ''], ['!gCSS.__acJsApiKnownOff() &&', '']] },
+    { name: 'accessor-publish-renamed', f: 'sw', expect: ['wiring'],
+      pairs: [['self.__acJsApiKnownOff = __acJsApiKnownOff;', 'self.__acJsApiKnownOffX = __acJsApiKnownOff;']] },
+    { name: 'accessor-publish-reordered', f: 'sw', expect: ['wiring'],
+      pairs: [['self.__acJsApiKnownOff = __acJsApiKnownOff;\n    self.__acIsOwnExtensionTab = __acIsOwnExtensionTab;\n    self.__acJsApiGate = __acJsApiGate;',
+               'self.__acJsApiGate = __acJsApiGate;\n    self.__acIsOwnExtensionTab = __acIsOwnExtensionTab;\n    self.__acJsApiKnownOff = __acJsApiKnownOff;']] },
+  ];
+  for (const m of MUT) {
+    let curSw = swText0, curPre = pre0, fair = true;
+    for (const [from, to] of m.pairs) {
+      const t = (m.f === 'sw' ? curSw : curPre);
+      if (!from || cnt(t, from) !== 1) { mBad.push(m.name + ': anchor found ' + (from ? cnt(t, from) : '0 (empty anchor)') + ' time(s): ' + js(String(from).slice(0, 60))); fair = false; break; }
+      if (from.indexOf('/*') < 0 && cnt(acStripComments(t), from) !== 1) { mBad.push(m.name + ': the anchor is prose, not code: ' + js(from.slice(0, 60))); fair = false; break; }
+      if (m.f === 'sw') curSw = t.split(from).join(to); else curPre = t.split(from).join(to);
+    }
+    if (!fair) continue;
+    if (curSw === swText0 && curPre === pre0) { mBad.push(m.name + ': the mutation changed NOTHING (NO-OP)'); continue; }
+    try { new vm.Script(m.f === 'sw' ? curSw : curPre, { filename: 'B79-mut-' + m.name }); }
+    catch (e) { mBad.push(m.name + ': not a fair mutation — the mutated copy does not compile (' + String((e && e.message) || e) + ')'); continue; }
+    const got = failing(assess(curSw, curPre));
+    const want = GROUPS.filter((k) => m.expect.includes(k));
+    if (got.join(',') !== want.join(',')) mBad.push(m.name + ': expected exactly [' + want.join(',') + '] to go red, got [' + got.join(',') + ']');
+  }
+  let afterSw = '', afterPre = '';
+  try { afterSw = SHA(fs.readFileSync(F_SW, 'utf8')); afterPre = SHA(fs.readFileSync(F_PRE, 'utf8')); }
+  catch (e) { afterSw = afterPre = 'unreadable: ' + ((e && e.message) || e); }
+  if (afterSw !== before.sw || afterPre !== before.pre) mBad.push('the mutation proof WROTE to mv3-build: sw.js hashes ' + afterSw.slice(0, 16) + '… / sw_prelude.js ' + afterPre.slice(0, 16) + '…, the run started from ' + before.sw.slice(0, 16) + '… / ' + before.pre.slice(0, 16) + '…');
+
+  const bad = failing(base).map((k) => k + ': ' + base[k].join('; '));
+  check('advOpts.noJsApi (Disable page scripting): the prelude injection helpers decide through the worker gate — web pages get NOTHING when the option is on (one marker line and one answer per refusal), the own popup document stays injectable and another extension page is not exempt, the option off injects the right file/code, a known-off burst pays no chrome.tabs.get, and a call that arrives before the flag is known is queued and replayed instead of injected (2026-12-31)',
+    bad.length === 0,
+    bad.length ? bad.join(' | ')
+      : 'shipped sw.js gate functions + shipped sw_prelude guard/helpers run in 6 vm scenarios (ON web, ON own tab, ON other-extension tab, OFF correctness, OFF burst, flag-unknown); answers, markers and chrome.* calls counted through synchronous stubs');
+  check('the B79 prelude-gate pin has teeth: ' + MUT.length + ' in-process mutations of the shipped sw.js/sw_prelude.js, each caught by exactly the group(s) that document it, shipped bytes hash-identical afterwards (2026-12-31)',
+    mBad.length === 0,
+    mBad.length ? 'NOT detected: ' + mBad.join('; ') : 'all ' + MUT.length + ' mutations rejected; mv3-build/sw.js and mv3-build/sw_prelude.js still hash ' + before.sw.slice(0, 16) + '… / ' + before.pre.slice(0, 16) + '…');
+  note('B79 group split', 'the three per-helper guard-call removals are visible to refusal AND unknown by design (the guard is also what keeps an undecided call from running blind); the sandbox publishes the accessors itself, so editing the sw.js publish block goes red in wiring only — where the position (after __acIsOwnExtensionTab, before importScripts) is checked too. The known-off fast path is measured, not asserted: scenario D counts chrome.tabs.get on the shipped default.');
+}
+
 // ---------- summary ----------
 setTimeout(() => {
   console.log('---');
   console.log('SUMMARY: ' + passes + ' pass, ' + gaps + ' known gaps, ' + failures + ' FAIL, ' + notes + ' notes');
   process.exitCode = failures ? 1 : 0;
-}, 250);
+  // 2000 ms (was 250, 2026-12-31): the summary must stay the LAST timer of the run — the
+  // hover-probe model watchdog moved to 1500 ms, and every deferred check (the B74 pattern) is
+  // scheduled far earlier, so it still reports before this line. A case that legitimately stalls is
+  // caught by its own timeout, well inside both windows.
+}, 2000);

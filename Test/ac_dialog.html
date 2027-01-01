@@ -1,0 +1,44 @@
+<!doctype html>
+<!--
+  ac_dialog.html — TEST FIXTURE (not part of the build): the TOP frame of the
+  VISIBLE-DIALOG proof (driver: Test/cdp_dialog_proof.js).
+
+  Purpose: every previous proof of JS injection in this port was a RETURN VALUE or a
+  DOM trace. This fixture makes the same paths produce a dialog a human can see, and
+  the dialog TEXT itself carries the self-identification (world tag, location.href,
+  window===top, chrome.runtime.id, typeof ACtl, MAIN-world sentinel visibility), so
+  what the screen shows and what the log records are the same string.
+
+  Tree (exactly one frame per depth — so one dialog per case is unambiguous):
+    depth 0  ac_dialog.html                     data-ac-tag="top"        depth 0
+    depth 1  ac_dialog_child.html?tag=child&embed=1                      depth 1
+    depth 2  ac_dialog_child.html?tag=grandchild                         depth 2
+
+  Each frame's OWN MAIN-world script does two things at parse time:
+    * writes data-ac-tag / data-ac-depth on <html> and a window.__AC_PAGE_SENTINEL in
+      the MAIN world — extension worlds cannot see that expando (measured 2026-12-29
+      in Test/LIVE-BASELINE.md §15.4), which is what makes the two worlds separable;
+    * fires a DECOY alert ("AC-DECOY|<tag>|nonce=…") that no extension code wrote.
+      The driver must log it and must never classify it as extension-injected, so
+      "the extension injected it" stays a proven fact, not an assumption.
+  The <iframe> is declared BEFORE the script so a blocking load-time alert cannot stop
+  the child from being created.
+-->
+<html><head><meta charset="utf-8"><title>ac-dialog-top</title></head>
+<body style="margin:0;font:14px sans-serif;background:#f5f7fa">
+<div style="position:absolute;left:8px;top:8px">Dialog proof — TOP (depth 0). Dialogs below are authored by this page (decoy) or by the extension (AC-DLG).</div>
+<iframe id="c1" src="ac_dialog_child.html?tag=child&embed=1"
+        style="position:absolute;left:8px;top:40px;width:640px;height:420px;border:2px solid #06c;background:#fff"></iframe>
+<script>
+(function () {
+  var TAG = 'top', DEPTH = 0;
+  document.documentElement.setAttribute('data-ac-tag', TAG);
+  document.documentElement.setAttribute('data-ac-depth', String(DEPTH));
+  window.__AC_PAGE_SENTINEL = 'PAGE-SENTINEL-' + TAG + '-' + Date.now();
+  try {
+    window.__acDecoyNonce = 'd' + Math.random().toString(36).slice(2);
+    alert('AC-DECOY|' + TAG + '|nonce=' + window.__acDecoyNonce + '|href=' + location.href + '|writtenBy=page-script');
+  } catch (e) {}
+})();
+</script>
+</body></html>
