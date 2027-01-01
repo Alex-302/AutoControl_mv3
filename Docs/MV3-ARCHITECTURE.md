@@ -50,40 +50,6 @@
   use `eval` (sandbox CSP allows `'unsafe-eval'`); content scripts →
   userScripts bridge via SW (`execUserFunc`); toggle-off is cached
   (`__acUsOk=false`).
-- **Private scripting bridge (2026-12-28):** the old
-  `window.postMessage` bridge is GONE. The USER_SCRIPT world talks to the SW
-  only via `chrome.runtime.sendMessage` (`onUserScriptMessage`: `__acUs =
-  "api" | "mainWorld" | "execResult"`) and a private port
-  (`connect({name:"ac-us-evt"})` -> `onUserScriptConnect` for ACtl.on/off
-  events). execUserFunc results return SW -> file42 over private
-  `chrome.tabs.sendMessage({type:"execUserFuncResult", id, enc}, {frameId})`.
-  Values cross as tagged JSON (`__acEncVal`/`__acDecVal`); z-bundles are
-  evaluated locally in the USER_SCRIPT proxy (`__acResolve`), so
-  `configureWorld` also sets `messaging: true` and `'unsafe-eval'` for the
-  isolated world (awaited by `__acEnsureWorld` before every execute).
-- **`runInPageCtx` MAIN-world return value (CLOSED 2026-12-31).**
-  `ACtl.runInPageCtx(func)` no longer crosses the page's own window: the FUNC
-  branch injects a self-contained body that runs the user function and returns a
-  tagged envelope (`{ok:1,v:__acEnc(result)}` / `{ok:0,error:…}`) as the
-  completion value of `chrome.userScripts.execute`, and the SW reads that value
-  back over its private channel. Before this it was the ONE ACtl call that did
-  cross the page window, going out as `{funcName,args}` and coming back as
-  `{response,funcName,acN}` (the 2026-12-29 design, superseded; `Docs/GOTCHAS.md`
-  keeps the dated history and the remaining traps).
-  Measured on Chrome Dev 162.0.8222.0 (`Test/LIVE-BASELINE.md` §7, cases A-N),
-  which is what made the closure possible: `chrome.userScripts.execute` **does
-  await a thenable completion value** and returns it (an async function returning
-  `{ok:1,n:42}` came back 54 ms later, `results[0].result` = the value; a side
-  effect written to `window` was read back by a second execute, so the code
-  really runs in the page's MAIN world). Three constraints from the same probe
-  are the reason the envelope is mandatory rather than cosmetic: a rejected
-  promise, an async `throw` and a synchronous `throw` all come back as
-  `result: null` with the execute promise **fulfilled** (no error field
-  anywhere); a DOM node comes back as `{}` (silently emptied); `undefined`, a
-  function and a Symbol come back as `null`. `null` is therefore ambiguous, and
-  the shipped transport uses `null == c` for "no answer" (`file77.js`) - so
-  "answered" vs "never answered" is decided by the envelope's own `ok` field,
-  never by the value.
 - Background scripts run in the `file23.html` sandbox IFRAME hosted in the
   **offscreen document** (created by the SW on demand — `_Uu` proxy routes
   BGScript iframe creation there).

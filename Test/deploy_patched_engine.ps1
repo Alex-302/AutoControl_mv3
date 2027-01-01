@@ -1,17 +1,4 @@
-﻿# deploy_patched_engine.ps1 - deploys the patched v19 native engine (zone-table mouseOver fix) into %LOCALAPPDATA%\AutoControl with a SHA-256 verification of the copy on disk.
-#
-# WHY: the safe route from a freshly built engine to the one the browser actually loads: it stops
-# ONLY the Chrome SxS test browser, kills ONLY orphan Zero/engine pairs whose parent died (a live pair
-# belonging to stable Chrome/Edge is never touched), backs the current engine up to .orig once, copies
-# AutoControl_native\patched\AutoCtrl_2025.4.22.0.v19.exe, and refuses an unknown hash unless -Force.
-# The expected hashes are pinned to the documented v19/pristine builds, so a swapped binary is caught
-# here instead of in a live hover test.
-#
-# Usage:
-#   powershell -ExecutionPolicy Bypass -File Test\deploy_patched_engine.ps1 [-KeepChrome] [-Force] [-Source <engine.exe>]
-# Requires: AutoControl_native\patched\AutoCtrl_2025.4.22.0.v19.exe to exist (rebuild: powershell -File Test\build_native.ps1 -UpdatePatched). -KeepChrome skips the SxS stop when you stopped the browser yourself.
-# Exit: prints "DEPLOYED OK" plus the relaunch/verify next steps and exits 0; Write-Error + exit 1 when the source is missing or the copied hash mismatches; an unknown hash without -Force is refused.
-<#
+﻿<#
 .SYNOPSIS
   Deploy the patched native engine (v19 — zone-table mouseOver fix) into
   %LOCALAPPDATA%\AutoControl.

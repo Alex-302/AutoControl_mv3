@@ -1,12 +1,3 @@
-# _ac_win_probe.ps1 - one-off Win32 probe: WindowFromPoint/GetClassName/GetWindowRect at fixed page/tabstrip/titlebar points, then a full EnumChildWindows class dump of the top-level ancestor.
-#
-# WHY: left from the session that mapped Chrome's window tree - locating the legacy
-# Chrome_RenderWidgetHostHWND page window the later MSAA/hover probes address. Points are hardcoded in
-# the file; the output is one line per point plus every child hwnd + class under the root window.
-#
-# Usage:
-#   powershell -File Test\_ac_win_probe.ps1   (no arguments; the probed points are hardcoded)
-# Exit: prints the point lines ("page(...)/tabstrip(...)/titlebar(...) hwnd=... class=... rect=...") and the child-window list; always exit 0.
 Add-Type @"
 using System;
 using System.Text;

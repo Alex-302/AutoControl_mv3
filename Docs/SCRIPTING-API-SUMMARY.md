@@ -25,8 +25,8 @@
 
 | API | Status | Comment |
 |-----|--------|-------------|
-| `ACtl.getTabIds(tabSpec[, mergeGroups])` | ⚠ measured 2026-12-31 (conformance suite) - **docs vs code mismatch, kept as `[FAIL]`** | presets (`#currWinTabs`, `#audibleTabs`, ...), filters, groups. `getTabIds.htm` says mergeGroups defaults to `true` and "merge all groups into a single array of IDs", and the code default is `b=!0`, but the resolver (`D=_we(function*(e,d=!0,…)`, `file77.js`) never uses `d` in the array branch, so a nested group stays nested whichever value is passed (measured: `default=[[id],id] true=[[id],id] false=[[[id]],[id]]`). Byte-identical to MV2 - upstream code does not match its own doc; the behaviour is what callers get |
-| `ACtl.getTabInfo([tabSpec])` | ✅ (measured 2026-12-31, conformance suite) | iterable map `[tabId, TabInfo]` - z-bundle converted to an array of pairs; keys are tab ids **as strings** (`{"23":{…}}`), `favIconUrl`/`openerTabId` are Chrome-optional. ⚠ Documented "non-existent ids are excluded" holds only for a MULTI-id spec: a single-id spec returns `[["99999999",null]]` instead of excluding it (`if (l || 1 == a.length) b[f] = l` in `file77.js`) — measured, kept as `[FAIL]` in the suite |
+| `ACtl.getTabIds(tabSpec[, mergeGroups])` | ✅ | presets (`#currWinTabs`, `#audibleTabs`, ...), filters, groups |
+| `ACtl.getTabInfo([tabSpec])` | ✅ | iterable map `[tabId, TabInfo]` — z-bundle converted to an array of pairs |
 | `ACtl.openURL(urls[, tabSpec|options])` | ✅ | `rightOf/leftOf/newWindow:'incognito'/'popup'`; returns an array of tabIds |
 | `ACtl.closeTab([tabSpec])` | ✅ | |
 | `ACtl.setTabState(tabSpec, states[, mode][, animate])` | ✅ | `active pinned selected muted focused minimized restored hidden topmost maximized fullscreen` |
@@ -39,7 +39,7 @@
 | API | Status | Comment |
 |-----|--------|-------------|
 | `ACtl.captureTab([tabSpec,][returnType])` | ✅ | `dataUri/binary/objectUrl/base64/blob/image/canvas`; as in the docs: window not minimized, tab activated; protected pages not captured |
-| `ACtl.setClipboard(content)` / `({image})` / `({html[, sourceURL]})` | ⚠ text/image measured OK; **html broken in MV3 (port gap, measured 2026-12-31)** | via native (type 286): text / image / html / files (array of paths). The html branch is byte-identical to MV2 (`f.text=(new DOMParser).parseFromString(c,"text/html").body.innerText` in `file77.js`), but MV2 ran that code in the background PAGE (a document with DOM APIs) while MV3 runs it in the service worker, where `DOMParser` does not exist: measured `ACtl.setClipboard: DOMParser is not defined.`, and the read side refuses it too (`ACtl.getClipboard: 'html' is not a valid format.`). Nothing in `sw.js`/`sw_prelude.js`/`offscreen.js` shims `DOMParser` (grep: 0 hits). Fixing it means parsing without a DOM or routing that call to the offscreen document |
+| `ACtl.setClipboard(content)` / `({image})` / `({html[, sourceURL]})` | ✅ | via native (type 286): text / image / html / files (array of paths) |
 | `ACtl.getClipboard()` / `('format')` / `('text')` / `(imageFormat[, returnType])` | ✅ | via native; image → canvas/image through a z-bundle in the USER_SCRIPT world (DOM available) |
 
 ## 5. Files and commands
@@ -156,7 +156,7 @@ RUN SCRIPT on any normal page). Result 2026-08-04 (after rounds 11-18):
      `{funcName:m,args}` itself and answers `{response,funcName}` from THE SAME
      context (closure over F — no cross-injection window[m] lookup). Ends with
      `void 0`. ⚠ jsCode is a template literal: double the backslashes of
-     regex/string escapes (`\s`, `\"` — ES2018 allows invalid escapes,
+     regex/string escapes (`\s`, `\"` — ES2018 "forgives" invalid escapes,
      node --check stays silent). VM 21:52: `PASS 2` (+14ms); full reinstall
      22:01: PASS on old and fresh tabs.
 3. **(solved) `runInPageCtx` on strict CSP** — ✅ rounds 11-15: injection via

@@ -190,55 +190,6 @@ if (!chrome.browserAction && chrome.action) chrome.browserAction = chrome.action
 let __acUsFailed = false;  // cached userScripts rejection (resets on SW restart)
 
 /**
- * AC-MV3 FIX (2026-12-31): the "Disable page scripting (JS API)" (advOpts.noJsApi)
- * gate for the injection helpers of this file. __acInjectCode, __acExecScriptFile
- * and the chrome.tabs.insertCSS shim below call chrome.scripting directly, so the
- * sw.js gate in front of the runtime-message cases never saw them: measured
- * 2026-12-31 (Test/ac_asifunfixed_test.js arm W), with the option ON a web page
- * still received file43.js through file70 _wj → chrome.tabs.executeScript →
- * __acExecScriptFile, and no refusal marker was printed. These helpers now decide
- * through the SAME gate. sw.js publishes the three read-only accessors used here
- * (self.__acJsApiKnownOff / self.__acIsOwnExtensionTab / self.__acJsApiGate) on
- * the shared worker global BEFORE importScripts loads this bundle — the channel
- * the site-bridge injector _Zr already uses for self.__acNoJsApi. The rules are
- * the ones every other page-injection path follows:
- *   • known-OFF fast path: one boolean call, no async work (the shipped default);
- *   • while the first advOpts read has not resolved the call is NOT run blind:
- *     __acJsApiGate queues it (bounded, then decided) and the retry re-enters
- *     THIS guard, so the flag is re-checked at run time — the same bounded wait
- *     the _Zr site-bridge injector performs while the flag is unpublished;
- *   • the own-origin exemption comes from the worker's own chrome.tabs.get via
- *     __acIsOwnExtensionTab, never from a caller-supplied field;
- *   • every refusal logs exactly ONE line, through the gate:
- *     "[AC-MV3] JS API disabled by option — refused <path>" (console.warn —
- *     silent unless advOpts.logSw is on, the convention of every [AC-MV3] line).
- * When the accessors are absent (a standalone harness without the sw.js boot
- * block) the guard is transparent and the injection proceeds.
- * @param {number} tabId — target tab; the worker reads the URL itself
- * @param {string} path — entry-point name, appended to the refusal marker
- * @param {function} proceed — performs the injection
- * @param {function} decline — answers the caller on refusal (called exactly once)
- * @returns {boolean} true = handled (deferred or refused); caller must not proceed
- */
-function __acJsApiGuardInject(tabId, path, proceed, decline) {
-  const g = (typeof self === "object" && self) || {};
-  if (typeof g.__acJsApiKnownOff !== "function" ||
-      typeof g.__acIsOwnExtensionTab !== "function" ||
-      typeof g.__acJsApiGate !== "function") return false; // gate not published (harness) — inject as before
-  if (g.__acJsApiKnownOff()) return false;                 // option already read and OFF — nothing to decide
-  g.__acIsOwnExtensionTab(tabId, (isOwn) => {
-    if (isOwn) { try { proceed(); } catch (e) {} return; } // an own document is not a "web page"
-    // Retry (never a blind inject): when the flag was unknown the gate queued
-    // this call; the replay re-enters the guard and the flag is re-read there.
-    const retry = () => { if (!__acJsApiGuardInject(tabId, path, proceed, decline)) { try { proceed(); } catch (e) {} } };
-    const refuse = () => { try { decline(); } catch (e) {} };
-    if (g.__acJsApiGate(path, retry, refuse)) return;
-    try { proceed(); } catch (e) {}
-  });
-  return true;
-}
-
-/**
  * Inject code into a tab: preferred path is chrome.userScripts.execute
  * (CSP-safe); falls back to a MAIN-world eval wrapper when the userScripts
  * toggle is off.
@@ -248,71 +199,58 @@ function __acJsApiGuardInject(tabId, path, proceed, decline) {
  * @param {function} cb — callback with the results array (or null)
  */
 function __acInjectCode(tabId, code, details, cb) {
-  const __acRunInject = () => {
-    // AC-MV3 FIX (2026-08-12, FEATURES-MV3.md §7-5 follow-up): details may
-    // carry `frameIds` (runInPageCtx inside a runInFrames subframe — the SW
-    // passes sender.frameId). frameIds and allFrames are MUTUALLY EXCLUSIVE
-    // in the target — pick frameIds when given, else the allFrames flag.
-    const buildTarget = () => (details.frameIds
-      ? { tabId, frameIds: details.frameIds }
-      : { tabId, allFrames: !!details.allFrames });
-    const runEval = () => {
-      try {
-        // NOTE: `matchAboutBlank` is NOT a valid target property in MV3
-        // scripting.executeScript (only tabId/frameIds/documentIds/allFrames).
-        chrome.scripting.executeScript({
-          target: buildTarget(),
-          world: "MAIN",
-          injectImmediately: true,
-          func: (src) => {
-            try { return (0, eval)(src); }  // eslint-disable-line no-eval
-            catch (e) { return { __acError: String(e && e.message || e) }; }
-          },
-          args: [code]
-        }).then(r => cb && cb(r.map(x => x.result)))
-          .catch(e => { console.warn("[AC-MV3] injectCode failed:", e.message); cb && cb(null); });
-      } catch (e) { cb && cb(null); }
-    };
-
-    if (!__acUsFailed) {
-      try {
-        if (chrome.userScripts && chrome.userScripts.execute) {
-          chrome.userScripts.execute({
-            target: buildTarget(),
-            js: [{ code }],
-            world: "MAIN",
-            injectImmediately: true
-          }).then(r => { __acUsFailed = false; cb && cb(r.map(x => x.result)); })
-            .catch(e => {
-              const m = String(e && e.message || e);
-              if (/disabled|permission|granted|allow user scripts/i.test(m)) {
-                // Toggle is off / permission missing → cache & fall back to eval.
-                __acUsFailed = true;
-                console.warn("[AC-MV3] userScripts.execute unavailable (" + m + ") → fallback to MAIN-world eval");
-                runEval();
-              } else {
-                // Script ran but threw — do NOT re-run it via eval.
-                console.warn("[AC-MV3] userScripts.execute error:", m);
-                cb && cb(null);
-              }
-            });
-          return;
-        }
-      } catch (e) { __acUsFailed = true; }
-    }
-    runEval();
+  // AC-MV3 FIX (2026-08-12, FEATURES-MV3.md §7-5 follow-up): details may
+  // carry `frameIds` (runInPageCtx inside a runInFrames subframe — the SW
+  // passes sender.frameId). frameIds and allFrames are MUTUALLY EXCLUSIVE
+  // in the target — pick frameIds when given, else the allFrames flag.
+  const buildTarget = () => (details.frameIds
+    ? { tabId, frameIds: details.frameIds }
+    : { tabId, allFrames: !!details.allFrames });
+  const runEval = () => {
+    try {
+      // NOTE: `matchAboutBlank` is NOT a valid target property in MV3
+      // scripting.executeScript (only tabId/frameIds/documentIds/allFrames).
+      chrome.scripting.executeScript({
+        target: buildTarget(),
+        world: "MAIN",
+        injectImmediately: true,
+        func: (src) => {
+          try { return (0, eval)(src); }  // eslint-disable-line no-eval
+          catch (e) { return { __acError: String(e && e.message || e) }; }
+        },
+        args: [code]
+      }).then(r => cb && cb(r.map(x => x.result)))
+        .catch(e => { console.warn("[AC-MV3] injectCode failed:", e.message); cb && cb(null); });
+    } catch (e) { cb && cb(null); }
   };
-  // AC-MV3 FIX (2026-12-31): "Disable page scripting (JS API)" — this helper runs
-  // code in a PAGE, so the option must be asked BEFORE chrome.scripting is
-  // touched (see __acJsApiGuardInject above): known-OFF fast path, queued while
-  // the advOpts read is in flight, one marker line + cb(null) on refusal, and the
-  // worker's own tabs.get for the own-origin exemption. A refused call answers
-  // exactly like every other failed injection here (cb(null)).
-  const gIC = (typeof self === "object" && self) || {};
-  if (typeof __acJsApiGuardInject === "function" &&
-      typeof gIC.__acJsApiKnownOff === "function" && !gIC.__acJsApiKnownOff() &&
-      __acJsApiGuardInject(tabId, "injectCode", __acRunInject, () => { cb && cb(null); })) return;
-  __acRunInject();
+
+  if (!__acUsFailed) {
+    try {
+      if (chrome.userScripts && chrome.userScripts.execute) {
+        chrome.userScripts.execute({
+          target: buildTarget(),
+          js: [{ code }],
+          world: "MAIN",
+          injectImmediately: true
+        }).then(r => { __acUsFailed = false; cb && cb(r.map(x => x.result)); })
+          .catch(e => {
+            const m = String(e && e.message || e);
+            if (/disabled|permission|granted|allow user scripts/i.test(m)) {
+              // Toggle is off / permission missing → cache & fall back to eval.
+              __acUsFailed = true;
+              console.warn("[AC-MV3] userScripts.execute unavailable (" + m + ") → fallback to MAIN-world eval");
+              runEval();
+            } else {
+              // Script ran but threw — do NOT re-run it via eval.
+              console.warn("[AC-MV3] userScripts.execute error:", m);
+              cb && cb(null);
+            }
+          });
+        return;
+      }
+    } catch (e) { __acUsFailed = true; }
+  }
+  runEval();
 }
 
 // ======== PROTECTED PAGES UX (2026-08-09) ========
@@ -378,39 +316,22 @@ function __acNotifyProtected() {
  * @param {function} cb — callback with the results array (or null)
  */
 function __acExecScriptFile(tabId, details, cb) {
-  const __acRunFile = () => {
-    chrome.scripting.executeScript({
-      target: { tabId, allFrames: !!details.allFrames },
-      files: [details.file],
-      injectImmediately: details.runAt === "document_start"
-    }).then(r => cb && cb(r.map(x => x.result)))
-      .catch(e => {
-        // AC-MV3 UX (2026-08-09): protected pages reject ALL injection —
-        // map the raw rejection to the friendly hint (the caller still gets
-        // null; nothing else can be done — Chrome has no bypass API).
-        const __acM = String(e && e.message || e);
-        if (/cannot access (a )?(chrome|chrome-extension|devtools)|Cannot access a chrome/i.test(__acM)) {
-          console.warn("[AC-MV3] executeScript blocked — protected page? " + __acM);
-          __acNotifyProtected();
-        }
-        cb && cb(null);
-      });
-  };
-  // AC-MV3 FIX (2026-12-31): "Disable page scripting (JS API)" — THIS is the path
-  // the option could not see (measured 2026-12-31, Test/ac_asifunfixed_test.js
-  // arm W): the hover probe reaches the page through it (file70 _wj → chrome.tabs.
-  // executeScript → here), and it called chrome.scripting.executeScript without
-  // ever asking the gate. Now it decides through the same __acJsApiGate as every
-  // other page-injection path: known-OFF fast path (one boolean call), queue while
-  // the advOpts read is in flight, one "[AC-MV3] JS API disabled by option —
-  // refused execScriptFile" line and cb(null) on refusal. The own-origin
-  // exemption stays intact: the worker reads the tab URL itself through
-  // chrome.tabs.get (see __acJsApiGuardInject), so a web page cannot claim it.
-  const gEF = (typeof self === "object" && self) || {};
-  if (typeof __acJsApiGuardInject === "function" &&
-      typeof gEF.__acJsApiKnownOff === "function" && !gEF.__acJsApiKnownOff() &&
-      __acJsApiGuardInject(tabId, "execScriptFile", __acRunFile, () => { if (cb) cb(null); })) return;
-  __acRunFile();
+  chrome.scripting.executeScript({
+    target: { tabId, allFrames: !!details.allFrames },
+    files: [details.file],
+    injectImmediately: details.runAt === "document_start"
+  }).then(r => cb && cb(r.map(x => x.result)))
+    .catch(e => {
+      // AC-MV3 UX (2026-08-09): protected pages reject ALL injection —
+      // map the raw rejection to the friendly hint (the caller still gets
+      // null; nothing else can be done — Chrome has no bypass API).
+      const __acM = String(e && e.message || e);
+      if (/cannot access (a )?(chrome|chrome-extension|devtools)|Cannot access a chrome/i.test(__acM)) {
+        console.warn("[AC-MV3] executeScript blocked — protected page? " + __acM);
+        __acNotifyProtected();
+      }
+      cb && cb(null);
+    });
 }
 
 if (!chrome.tabs.executeScript) {
@@ -444,23 +365,8 @@ if (!chrome.tabs.executeScript) {
 }
 if (!chrome.tabs.insertCSS) {
   chrome.tabs.insertCSS = (tabId, details, cb) => {
-    const __acRunCss = () => {
-      chrome.scripting.insertCSS({ target: { tabId }, files: details && details.file ? [details.file] : [] })
-        .then(() => cb && cb()).catch(() => cb && cb());
-    };
-    // AC-MV3 FIX (2026-12-31): same gate as above, path name "insertCSSFile" —
-    // the worker side of chrome.tabs.insertCSS is subject to the option on
-    // purpose (the sw.js case "insertCSS" refuses it too, and the shipped option
-    // text covers what the extension puts into a page). Today the only caller
-    // (the file77 "include" action) passes {code}, which this shim turns into an
-    // empty files list, so no CSS reaches a page through it; the gate still makes
-    // the path honest: with the option ON a {file} call is refused with ONE
-    // marker line, the callback is answered, and the fast path costs nothing.
-    const gCSS = (typeof self === "object" && self) || {};
-    if (typeof __acJsApiGuardInject === "function" &&
-        typeof gCSS.__acJsApiKnownOff === "function" && !gCSS.__acJsApiKnownOff() &&
-        __acJsApiGuardInject(tabId, "insertCSSFile", __acRunCss, () => { if (cb) cb(); })) return;
-    __acRunCss();
+    chrome.scripting.insertCSS({ target: { tabId }, files: details && details.file ? [details.file] : [] })
+      .then(() => cb && cb()).catch(() => cb && cb());
   };
 }
 

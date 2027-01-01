@@ -186,7 +186,7 @@ AutoControl-Keyboard-shortcuts-Mouse-gestures-Chrome/
   script that turns one into the other). The folder also holds the host
   manifests and our zone helper.
   It is NOT a separate component: the exes are the *decrypted* copies of what
-  the extension deploys, kept for verification and for antivirus false-positive checks.
+  the extension deploys, kept for verification and antivirus/security review.
   The extension never reads this folder — it deploys the **patched** engine
   from its own embedded payload (`file76.dat`, see
   [§4.0](#40-where-the-native-binaries-come-from)) and the helper from
@@ -220,41 +220,9 @@ Open
 
 | Toggle | Required? | Purpose |
 | --- | --- | --- |
-| **Allow user scripts** | ✅ **REQUIRED** | Runs **your** code inside web pages. Run Script (non-background) and the `ACtl.*` page APIs execute through `chrome.userScripts` (Chrome 120+); with the toggle off such an action reports *"userScripts API unavailable — enable 'Allow user scripts' on chrome://extensions"*. This does **not** switch off the extension's own JavaScript: the service worker, the settings page, the offscreen document and the manifest-declared content script keep running (none of them uses `chrome.userScripts`), and hotkeys, gestures and the other native actions keep working too — they go to the native component, not into the page. Turning the toggle back on needs no reload, though recovery can take up to a minute. |
+| **Allow user scripts** | ✅ **REQUIRED** | The Run Script engine executes user code via `chrome.userScripts` (Chrome 120+). Without this toggle, scripts fall back to a MAIN-world eval that is blocked by strict page CSP. If the toggle is off, script actions fail with *"userScripts API unavailable — enable 'Allow user scripts' on chrome://extensions"*. |
 | **Allow access to file URLs** | ⚠️ optional | Needed **only** if you use local `file://` paths: `ACtl.getFile('C:\path\to\file.txt')`, `ACtl.saveURL(..., 'C:\path\to\file.txt')`, local page access / `file://` URL conditions in triggers. Same requirement as MV2. Leave off if you don't use file paths. |
 | **Allowed in Incognito** | ⚠️ optional | Only if you want AutoControl to work in incognito windows. |
-
-> There is a fourth, in-options switch that also gates page code: **Options → Advanced Options →
-> "Disable page scripting (JS API)"** (`advOpts.noJsApi`). While it is on, the extension installs
-> no page-side code in web pages: its content-script file still runs on every page load, but it adds
-> no page globals, no `window` message listener and no injected element, so a page sees no code from
-> the extension. Run Script in a page, `ACtl.runInPageCtx` / MAIN-world injection, the
-> page-side bridge and the site bridge stop working; hotkeys, mouse gestures, toolbar buttons, the
-> native component and the settings page keep working. Like the page-facing toggles above, it
-> applies to pages **after they are reloaded** — see
-> [§3.2](#32-in-options-switch-disable-page-scripting-js-api).
-
-### 3.2 In-options switch: "Disable page scripting (JS API)"
-
-Open the AutoControl options page → **Advanced Options**. The checkbox is
-**"Disable page scripting (JS API)"**; it is stored as `advOpts.noJsApi` in
-`chrome.storage.local` and is **off by default** (the key is simply absent until you tick it).
-
-| | While the checkbox is ON |
-| --- | --- |
-| Stops working | **Run Script** in a page, `ACtl.runInPageCtx` and any other MAIN-world injection, the **page-side bridge** (`file42.js` installs nothing) and the **site bridge** (`_Zr`, the Import/View helper on the AutoControl pages). Each worker refusal logs one line — `[AC-MV3] JS API disabled by option — refused <path>` — visible with **Log service worker** on ([§7](#7-debugging-and-logging)). |
-| Keeps working | Hotkeys, mouse gestures, toolbar buttons and the whole native component (they go to the native engine, not into the page), plus the settings page itself, which is an extension page. Injection into the extension's **own** popup document stays allowed. |
-| Takes effect | **After the tab is reloaded.** The switch never reloads a tab: an already-open page keeps the bridge it already has, and a page opened while the switch was off keeps working until you reload it. So after turning it ON — and again after turning it OFF — reload every tab you want the change to apply to (`Ctrl+R`, or close and reopen). No extension reload is needed; the value is live through `storage.onChanged`. |
-
-Technical detail (the same fact as `Docs/FEATURES-MV3.md` §9, which is the source of truth): the
-worker decides every page-injection entry point in one place (`__acJsApiGate`, `sw.js`) and the
-bundle side reads the published value `self.__acNoJsApi`; `file42.js` decides once, when it loads.
-Measured 2026-12-31 on Chrome Dev `162.0.8222.0` (extension loaded from this repo's `mv3-build/`): with
-the switch ON the page-side bridge is not installed at all — in the extension's own content-script
-world `window.FN` and `window.runInPageCtx` are absent — while the content-script file itself is still
-executed and simply installs nothing. The per-name readings and how to take them (they must be read in
-the extension's world, not in the page's main world, and only on a tab created after the last reload)
-are in `Docs/CDP-DEBUGGING.md`.
 
 ---
 
@@ -608,7 +576,6 @@ Additional notes:
 | Symptom | Where to look |
 | --- | --- |
 | Scripts don't run / `userScripts API unavailable` | [§3.1](#31-extension-toggles) — enable "Allow user scripts" |
-| Page scripts stay silent with NO error and `JS API disabled by option` in the SW console | [§3.2](#32-in-options-switch-disable-page-scripting-js-api) — Options → Advanced Options → "Disable page scripting (JS API)" is ticked; untick it and reload the tab |
 | `getFile` on a local file fails | [§3.1](#31-extension-toggles) — enable "Allow access to file URLs" |
 | Nothing works (no hotkeys) — native not connected | §6.2 (connection), §6.4 (repair) |
 | The extension "restarts" while the installer runs | §6.2 — the one-time auto-reload, expected |

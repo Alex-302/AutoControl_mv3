@@ -1,13 +1,3 @@
-# _ac_msaa_probe.ps1 - one-off MSAA probe from the hover-region/MSAA investigation: what oleacc AccessibleObjectFromPoint ANSWERS (role/name/state) at fixed screen points (titlebar / tabstrip / page).
-#
-# WHY: kept for chronology from the sessions that mapped what MSAA reports at the points the engine
-# reads regions from. The target window handle is HARDCODED ($win = [IntPtr]1595456, line 18 - a value
-# from that run, stale now), and foreground is forced with an ALT tap + SetForegroundWindow before the
-# four fixed points are probed with WindowFromPoint + AccessibleObjectFromPoint.
-#
-# Usage:
-#   powershell -File Test\_ac_msaa_probe.ps1   (no arguments; edit the hardcoded $win handle to re-target)
-# Exit: prints one line per point (hwnd, class, MSAA hr, role/name/state); always exit 0.
 Add-Type -ReferencedAssemblies Accessibility @"
 using System;
 using System.Text;

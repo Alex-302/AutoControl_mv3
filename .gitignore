@@ -1,6 +1,2 @@
 # VS Code
 .vscode/
-
-# Local-only material, never committed (rules: AGENTS.md, "Local/ — files that are not committed").
-# Local/Docs holds temporary docs; Local/Temp holds scratch output that is deleted when stale.
-/Local/

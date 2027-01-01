@@ -1,13 +1,3 @@
-# _ac_fgcheck.ps1 - prints the foreground window (hwnd, title, class, pid and its process) so a probe run can PROVE focus was where it should be.
-#
-# WHY: one-off check left from the input/trigger sessions: gestures that "did nothing" often had simply
-# lost focus, so GetForegroundWindow + GetWindowText/GetClassName/GetWindowThreadProcessId are printed
-# verbatim before or after any injection to attribute a result to the right window. Neighbouring tools
-# inject (Test/_ac_mouse.ps1, Test/_ac_keypress.ps1); this one only reads.
-#
-# Usage:
-#   powershell -File Test\_ac_fgcheck.ps1   (no arguments)
-# Exit: prints "fg hwnd=... title=... class=... pid=..." and, when resolvable, a "proc:" line; no verdict codes.
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;

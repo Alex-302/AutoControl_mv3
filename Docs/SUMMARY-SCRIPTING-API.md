@@ -115,7 +115,7 @@ All previously failing items are closed:
   an already-existing `customEntities` — never creates the key. Test A14
   (mh_test.js); 5+ API-test runs — scripts survive var/pubVar ✅.
 
-### Round 16 - Diagnosis confirmed: the MV3 sandboxes are the culprit (2026-08-03)
+### Round 16 — DIAGNOSIS CONFIRMED: the MV3 sandboxes are the culprit (2026-08-03)
 - **Conclusion (confirmed by log analysis + Chrome docs)**: it is exactly the MV3 world isolation that breaks W()'s `runInPageCtx(func)` mechanism. The mechanism relies on a **shared mutable global between two pieces of code** (injection A hangs a listener, injection B does `var m = fn`, postMessage → A reads `window[m]`).
 - In MV2 both `<script>`s ran **in one MAIN world, synchronously** → `window.m` is guaranteed visible, the order is deterministic.
 - In MV3 every `userScripts.execute` creates a **separate execution context** (different VMs in DevTools) + the code is **wrapped in a function scope** (round 12) + execution is **asynchronous** (round 14). Result: **a shared global between injections is unavailable** — neither buffering nor ordering helps.

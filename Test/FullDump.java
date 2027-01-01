@@ -12,7 +12,7 @@ import java.util.*;
 
 public class FullDump extends GhidraScript {
     // Output INSIDE the repo (per user policy: no external paths).
-    private static final String OUT = System.getProperty("user.dir") + "/Test/native-disasm";
+    private static final String OUT = "C:/Work/AdGuard/Repos/Other/Alex-302/AutoControl_mv3/Test/native-disasm";
     private PrintWriter out(String name) throws Exception {
         File d = new File(OUT); d.mkdirs();
         return new PrintWriter(new FileWriter(new File(d, name)));

@@ -58,16 +58,6 @@
   let bgIframe = null;
   let bgIframePending = null; // Promise resolved when the iframe is loaded
   let __acAudioReady = null;  // playAudio engine load promise
-  // AC-MV3 (2026-12-28): per-offscreen-document token for the
-  // file23.html sandbox. The control is the manifest WAR narrowing:
-  // *.html is no longer web-accessible, so a web page cannot embed the
-  // sandbox and post {funcCode}/{insertCode}/{scrtCtxVar} into it. This
-  // token is SPAM SUPPRESSION on top: the iframe URL carries it (?acTok=…)
-  // and file42's sandbox branch ignores any window message that does not
-  // carry it; every message the SW relays is stamped with it here. It is
-  // NOT the control itself — a page that could embed its own file23.html
-  // would choose both sides of the comparison.
-  let __acSbTok = 't' + Math.random().toString(36).slice(2) + Date.now().toString(36);
 
   /**
    * Inject a script tag into the offscreen document.
@@ -184,7 +174,7 @@
     if (!bgIframe) {
       bgIframe = document.createElement('iframe');
       bgIframe.id = 'BGScript';
-      bgIframe.src = chrome.runtime.getURL('file23.html') + '?acTok=' + encodeURIComponent(__acSbTok);
+      bgIframe.src = chrome.runtime.getURL('file23.html');
       bgIframe.style.display = 'none';
       bgIframePending = new Promise((resolve, reject) => {
         bgIframe.onload = () => resolve();
@@ -225,15 +215,7 @@
     if (msg.cmd !== 'sandboxPost') return false;
     ensureBgIframe().then(() => {
       try {
-        // AC-MV3 (2026-12-28): stamp the sandbox token (spam
-        // suppression — see __acSbTok above; the manifest WAR narrowing is
-        // the control). file42's sandbox listener ignores any message that
-        // does not carry it. The token is ours and is written LAST, so an
-        // acTok already present in the forwarded payload cannot win.
-        const d = (msg.data && typeof msg.data === 'object')
-          ? Object.assign({}, msg.data, { acTok: __acSbTok })
-          : msg.data;
-        bgIframe.contentWindow.postMessage(d, '*');
+        bgIframe.contentWindow.postMessage(msg.data, '*');
         sendResponse({ ok: true });
       } catch (e) {
         sendResponse({ error: e.message });

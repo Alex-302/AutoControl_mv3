@@ -121,9 +121,7 @@
   `window._ja` path), `cdp_ext_reload.js` (reloads the unpacked extension
   via chrome://extensions UI — pierces the shadow DOM; the card's reload
   button is matched by its "Reload" label — launch Chrome with `--lang=en-US`
-  so the UI language is fixed. ⚠ Measured 2026-12-31: a run of it can leave the item
-  DISABLED; `Test/cdp_ext_enable.js` reports the real state and applies the working
-  recovery — symptom, dead ends and the fix are in `Docs/GOTCHAS.md`),
+  so the UI language is fixed),
   `cdp_cleanup_test.js` (restores the test trigger + unwraps `_Lk`),
   `cdp_break_postmsg.js` (Debugger breakpoint in postMsg to capture the
   real call stack), `_ac_mouse.ps1` (REAL OS mouse injection via
@@ -220,72 +218,6 @@
   actions (moveSelectMark) produce NO `[AC-ACT] ACT` log; extension-executed
   ones do. Type 185 (menu state) returns `{hilited, hovered, marked}` item
   indices; type 175 closes the menu; type 170 opens it (menuData).
-- **⚠ A CDP target can be ALIVE and SILENT at the same time — never trust an untimed call
-  (measured 2026-12-31).** With the monitor off and nobody at the machine, `Target.getTargets` answered
-  in 2–3 ms, `Target.activateTarget` in 5 ms, `Browser.getWindowForTarget` in 2 ms and the extension's
-  service worker answered `1+1` in 0 ms / `setTimeout(200)` in 207 ms — while the page target's
-  `Runtime.enable` and every `Runtime.evaluate` stayed unanswered after **>6000 ms, before and after
-  activation**. Nothing errors: an untimed `WebSocket` open or `send` simply never returns, which is how
-  a live measurement run died mid-flight (log frozen, 0 CPU) and, one step later, how it would have
-  reported "the extension did not answer" about a renderer that was only frozen. Rules: every CDP step
-  gets its own deadline and reports `THROTTLED/UNRESPONSIVE` with the measured number (as
-  `Test/cdp_v6_nested_test.js` now does — 6 s open, 8 s send, 4 s per liveness round trip, and it stops
-  before asking a human for a hand when the target is silent); treat "display on, target window is the
-  foreground window" as a precondition for any live pass until someone measures that occlusion does not
-  matter; and read the printed liveness line before believing any "no answer" result. Details and the
-  timings table: `Test/LIVE-BASELINE.md` §19.10.
-
-- **⚠ The second silent-target failure: CDP-pipe STARVATION while the renderer is ALIVE (measured
-  2026-12-31, ~09:05–09:25).** Seven hand attempts (logs `v6_run_hand1..7.out`) died identically: after
-  ~14+ rounds of sustained page-target traffic every page-target `Runtime.evaluate` answered
-  `__cdpTimeout stage:"send"` while the SW and browser targets kept answering in single-digit ms. This
-  is NOT the §19.10 freeze: run 7 installed a heartbeat in the top MAIN world (`__AC_HEARTBEAT`,
-  setInterval+rAF counter) and it kept ticking THROUGH the timeout (`n=22, stalled=0`) — the renderer
-  main thread was alive; the dead channel is the CDP pipe, starved by the driver's own page-side
-  traffic (probe answers + the postMessage floods the §19.3 arms inject). Controls that did NOT change
-  it: `--disable-gpu`, `--no-native` (`advOpts.useNative=false`), occlusion/backgrounding flags,
-  machine sleep. What DID survive: `--no-arm` — both measured runs (§19.15) completed all 40 rounds
-  with the page-side arms off, which is also why the §19.3 page-control lines stay `[GAP ]` until the
-  floods are rate-limited. Rules: a `__cdpTimeout stage:"send"` on an otherwise-healthy target is RIG
-  starvation, not product silence — check the heartbeat counter before believing either story; if it
-  ticks, cut driver load (no-arm / fewer probes) instead of blaming the extension; run with
-  `--kill-on-freeze` so the log stops at the first timeout and stays believable. Details:
-  `Test/LIVE-BASELINE.md` §19.15.
-
-- **⚠ A page-target `Runtime.evaluate` CANNOT see the content script — evaluate in the
-  extension's isolated world instead (measured 2026-12-31, Chrome Dev `162.0.8222.0`, build
-  loaded from this repo's `mv3-build/` via CDP `Extensions.loadUnpacked`).** `Runtime.evaluate`
-  on a page target runs in the MAIN world, while `file42.js` lives in the extension's ISOLATED
-  world, where `window` and `document` have their OWN JS wrappers. A main-world probe therefore
-  reads `window.FN`, `window.runInPageCtx` and `document.__acF42` as `undefined` on a perfectly
-  healthy page, and an ON/OFF comparison made that way proves nothing about the page bridge — it
-  measures the wrong world.
-  - **The method that works (used today)**: `Runtime.enable`, collect the
-    `Runtime.executionContextCreated` events, pick the context whose `name` is the extension
-    name and whose `origin` is `chrome-extension://<id>`, and pass that `contextId` to
-    `Runtime.evaluate`. Never read a `typeof` from the default (MAIN) context and call it the
-    content script.
-  - **What that reading returned on 2026-12-31** (`typeof` of each name, evaluated in the
-    extension's isolated-world context): "Disable page scripting (JS API)" **OFF** →
-    `window.FN` = `"function"`, `window.runInPageCtx` = `"function"`, `document.__acF42` =
-    `"boolean"`, `document.__acF42I` = `"number"`, `document.__acF42T` = `"number"`; the option
-    **ON** → `window.FN` and `window.runInPageCtx` are `undefined`. Those `window` names are the
-    real surfaces of the option; the page-side bridge is not installed at all when it is on
-    (`Docs/GOTCHAS.md`, and the reload rule in README §3.2).
-  - A probe that reads `undefined` for them is not evidence until the same command has proven
-    it is in the isolated world: evaluate a marker the content script cannot set
-    (`typeof window.__acProbe`) plus one it must set, in the SAME `contextId`, and print the
-    `contextId`/`origin` it used.
-- **`chrome.userScripts.execute` — the accepted shape, measured 2026-12-31**:
-  `chrome.userScripts.execute({target: {tabId}, world: "USER_SCRIPT", js: [{code}]})`. Every
-  other shape is REJECTED, so a failed call means the call was built wrong, not that the API is
-  off: `func` (the `scripting.executeScript` shape), `injection`, `script` and `js: {}` (an
-  object instead of an array) are all refused. Related dead end measured the same day:
-  `chrome.runtime.sendMessage({__acUs: …})` sent from the **content-script** world never gets an
-  answer — that channel is served by `chrome.runtime.onUserScriptMessage`, which only the
-  USER_SCRIPT world reaches (sw.js), so an `onMessage`-style probe from `file42`'s world times
-  out no matter how healthy the bridge is. Send it from a `userScripts.execute` run, or ask the
-  content script about its own globals instead.
 - **Import pipeline verified end-to-end (2026-08-30)**: with `! tabs test.acs`
   (triggers 116-122 + section 6 + menuSpec 7) storage ends with all 6
   triggers, `_ek` compiles 116-122, type 60 reaches the native with key 9

@@ -1,13 +1,3 @@
-# _ac_keypress2.ps1 - second-generation Ctrl+Tab injector that separates the chord variants Test/_ac_keypress.ps1 cannot express: hold duration, RELEASE ORDER (Tab up first vs Ctrl up first), and a repeat Tab press while Ctrl stays down.
-#
-# WHY: the Ctrl+Tab menu investigation had to tell whether the outcome depends on which key is released
-# first and whether an extra Tab while held merely moves the selection mark - _ac_keypress.ps1 fixes
-# both choices; here -ReleaseFirst controls the order and -RepeatTab adds another Tab down/up before
-# release. Like its sibling it drives the Chrome SxS window with keybd_event after taking foreground.
-#
-# Usage:
-#   powershell -File Test\_ac_keypress2.ps1 [-HoldMs N] [-ReleaseFirst tab|ctrl] [-RepeatTab] [-Esc]
-# Exit: prints "OK ctrl+tab held=... release=... repeat=..." or "OK esc"; exits 1 when no Chrome SxS window with a main handle exists.
 param(
   [int]$HoldMs = 600,             # hold time after Tab-down
   [string]$ReleaseFirst = "tab",  # "tab" = Tab up first then Ctrl up | "ctrl" = Ctrl up first then Tab up

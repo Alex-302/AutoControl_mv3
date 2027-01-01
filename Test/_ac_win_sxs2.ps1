@@ -1,12 +1,3 @@
-# _ac_win_sxs2.ps1 - one-off probe: EnumChildWindows class/rect dump of a HARDCODED window handle, plus WindowFromPoint class/rect at fixed titlebar/tabstrip/page points.
-#
-# WHY: the follow-up of _ac_win_sxs.ps1 from the same session - once the SxS top window was found, the
-# run pasted its handle into $win (line 16: [IntPtr]110843452, stale from that run) and dumped its
-# child tree and the point->hwnd map. Kept for chronology; re-target by editing $win.
-#
-# Usage:
-#   powershell -File Test\_ac_win_sxs2.ps1   (no arguments; edit the hardcoded $win handle and points)
-# Exit: prints the children list ("children of ...", one line per child with class+rect) and the four point lines; always exit 0.
 Add-Type @"
 using System;
 using System.Text;

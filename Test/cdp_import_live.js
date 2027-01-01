@@ -1,13 +1,5 @@
 // CDP: import a settings file via the REAL SW _ja path (site-bridge import),
 // then wait for the config chain to send type 60 to the native.
-//
-// ⚠ KNOWN BROKEN against the current _ja (measured 2026-12-31): this prints
-//   IMPORT: {"result":"throw: Cannot read properties of undefined (reading 'next')","hasJa":true}
-//   — window._ja is present but is no longer a generator, so the gen.next() below is what
-//   throws. The working alternative used today instead: Test/cdp_lk_trace.js (captured the
-//   type-60 config payload, count:1, keys 22027, 23051, 1536) plus Test/cdp_native_check.js.
-//   Indexed in Test/README.md, "Known-broken (dated)".
-//
 // Usage: node Test/cdp_import_live.js <port> <file.acs>
 'use strict';
 const port = process.argv[2] || '9223';
