@@ -62,23 +62,165 @@
       };
     } catch (e) {}
   }
+
+  // ======== PAGE-SCRIPTING OPTION (advOpts.noJsApi) ========
+  // AC-MV3 (2026-12-31): Options → Advanced Options → "Disable page scripting
+  // (JS API)". When ON the extension puts no code of its own into web pages:
+  // the content-script file still runs, but installs nothing — no userScripts
+  // execution (execUserFunc), no MAIN-world injection (execMainWorld /
+  // runInPageCtx, including the USER_SCRIPT runInPageCtx channel), no
+  // chrome.tabs.executeScript/insertCSS from the page shim, and file42.js
+  // installs no bridge at all. Every worker-side injection entry point asks
+  // __acJsApiGate() FIRST and answers "JS API disabled by option". The switch
+  // NEVER reloads a tab, so it is documented as applying to pages AFTER they
+  // are reloaded (an already-injected page keeps its bridge).
+  // The flag is cached by the SAME read as advOpts.logSw below (one storage
+  // read, one 500 ms safety net) and kept live through storage.onChanged,
+  // exactly like AC_LOG_SW. Until that read resolves no injection path may run
+  // page code: such calls are QUEUED and replayed (deferred, never dropped) —
+  // the same trick __acLogBuf/__acLogApplied use for the console.
+  let AC_NOJS_API = false;         // cached advOpts.noJsApi (shipped default: OFF)
+  let __acNoJsApiApplied = false;  // the read resolved → the gate is decided
+  let __acJsApiBuf = [];           // injection calls captured until it does
+  const AC_NOJS_API_ERR = "JS API disabled by option";                 // answer to the caller
+  const AC_NOJS_API_MARK = "[AC-MV3] JS API disabled by option — refused "; // + path name, ONE line per refusal
+  const __AC_JSAPI_BUF_MAX = 200;  // a never-resolving read must not grow forever
+
+  /**
+   * Publish the cached option and release everything captured before the
+   * storage read resolved. THE ONLY writer of AC_NOJS_API / self.__acNoJsApi.
+   * @param {boolean} on — value of advOpts.noJsApi
+   */
+  function __acSetNoJsApi(on) {
+    AC_NOJS_API = !!on;
+    __acNoJsApiApplied = true;
+    // Worker global: sw_core_bundle.js runs in this same global scope
+    // (importScripts), so the bundle side of the option reads it from here.
+    try { self.__acNoJsApi = AC_NOJS_API; } catch (e) {}
+    __acFlushJsApiGate();
+  }
+
+  /** Replay every injection call captured while the flag was unknown. */
+  function __acFlushJsApiGate() {
+    if (!__acNoJsApiApplied || !__acJsApiBuf.length) return;
+    const buf = __acJsApiBuf.splice(0, __acJsApiBuf.length);
+    for (const job of buf) { try { job(); } catch (e) {} }
+  }
+
+  /**
+   * THE gate in front of every worker path that runs code in a web page.
+   * @param {string} path — entry-point name, appended to the refusal marker
+   * @param {function} defer — re-runs the entry point once the flag is known
+   *   (the 500 ms safety net guarantees this happens even if storage hangs)
+   * @param {function} refuse — answers the caller with AC_NOJS_API_ERR
+   * @returns {boolean} true → the caller must NOT proceed (deferred or refused)
+   */
+  function __acJsApiGate(path, defer, refuse) {
+    if (!__acNoJsApiApplied) {
+      if (__acJsApiBuf.length < __AC_JSAPI_BUF_MAX) { __acJsApiBuf.push(defer); return true; }
+      // Queue full (a page flooding the SW while storage is stuck): answer it,
+      // do not leave the caller until its own timeout. Still no page code.
+      try { console.warn(AC_NOJS_API_MARK + path); } catch (e) {}
+      try { refuse(); } catch (e) {}
+      return true;
+    }
+    if (AC_NOJS_API) {
+      // ONE marker line per refusal. console.warn is silent unless
+      // advOpts.logSw is on — same convention as every other [AC-MV3] line.
+      try { console.warn(AC_NOJS_API_MARK + path); } catch (e) {}
+      try { refuse(); } catch (e) {}
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Read-only view of the gate for HOT paths (chrome.tabs.executeScript /
+   * insertCSS — every trigger action and the hover-probe injection go through
+   * them). true means: the option is ALREADY READ and OFF, i.e. nothing can be
+   * refused, so an entry point may do its work immediately and skip the
+   * __acIsOwnExtensionTab lookup — no chrome.tabs.get round trip, no guard
+   * timer on the shipped default path. AC_NOJS_API itself stays private to
+   * this block (the ONLY writer is __acSetNoJsApi).
+   * @returns {boolean} true = the flag is known and page scripting is allowed
+   */
+  function __acJsApiKnownOff() {
+    return __acNoJsApiApplied && !AC_NOJS_API;
+  }
+
+  /**
+   * AC-MV3 (2026-12-31): does `tabId` show THIS extension's own page (the
+   * file71.html popup, _Fo)? The URL is read by the WORKER through
+   * chrome.tabs.get — never taken from the message — so a web page cannot
+   * claim to be the popup: it can put any url it likes in the message, it
+   * cannot make tabs.get lie. Compares against chrome.runtime.id, so another
+   * extension's page is not exempt either.
+   * CALLED ONLY when the answer can matter: the two page-shim cases ask it
+   * when the option is ON (an own-origin target is still injectable) or while
+   * the storage read is pending; with the flag known and OFF they take the
+   * __acJsApiKnownOff() fast path and never reach this function.
+   * @param {number} tabId
+   * @param {function(boolean)} cb — true = an own-extension document (exempt)
+   */
+  function __acIsOwnExtensionTab(tabId, cb) {
+    let prefix = '';
+    try { prefix = 'chrome-extension://' + chrome.runtime.id + '/'; } catch (e) {}
+    let done = false;
+    const fin = (v) => { if (done) return; done = true; cb(v); };
+    if (!prefix || typeof tabId !== 'number') { fin(false); return; }
+    try {
+      chrome.tabs.get(tabId, (tab) => {
+        try { void chrome.runtime.lastError; } catch (e) {}   // no such tab → not our popup
+        fin(!!(tab && typeof tab.url === 'string' && tab.url.indexOf(prefix) === 0));
+      });
+    } catch (e) { fin(false); }
+    setTimeout(() => fin(false), 2000); // a callback that never arrives must not hang the request
+  }
+
+  // AC-MV3 FIX (2026-12-31): publish the three read-only accessors of the gate
+  // block on the shared worker global, so the sw_prelude injection helpers
+  // (__acExecScriptFile / __acInjectCode / the chrome.tabs.insertCSS shim) decide
+  // through THIS gate too. They call chrome.scripting.executeScript / insertCSS
+  // directly and were measured (2026-12-31, Test/ac_asifunfixed_test.js arm W) to
+  // be the page-injection paths the option could not see: with the option ON a
+  // web page still received file43.js through file70 _wj → chrome.tabs.
+  // executeScript → __acExecScriptFile, and no refusal marker was printed. The
+  // published value is a function reference only — the cached flag itself stays
+  // private to this block (its ONLY writer remains __acSetNoJsApi). Same channel
+  // the site bridge already uses (self.__acNoJsApi). Runtime lookups only: this
+  // runs once at boot, BEFORE the importScripts below loads the bundle that
+  // defines the helpers, so no caller can run before the accessors exist.
+  try {
+    self.__acJsApiKnownOff = __acJsApiKnownOff;
+    self.__acIsOwnExtensionTab = __acIsOwnExtensionTab;
+    self.__acJsApiGate = __acJsApiGate;
+  } catch (e) {}
+
   try {
     chrome.storage.local.get("advOpts", r => {
       AC_LOG_SW = !!(r && r.advOpts && r.advOpts.logSw);
       __acLogApplied = true;
       __acApplyLogging();
+      // AC-MV3 (2026-12-31): the same read caches the page-scripting option —
+      // one read serves both flags, so the gate opens as early as possible.
+      __acSetNoJsApi(!!(r && r.advOpts && r.advOpts.noJsApi));
     });
-  } catch (e) { __acLogApplied = true; __acApplyLogging(); }
+  } catch (e) { __acLogApplied = true; __acApplyLogging(); __acSetNoJsApi(false); }
   try {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area === "local" && changes.advOpts) {
         AC_LOG_SW = !!((changes.advOpts.newValue || {}).logSw);
         __acApplyLogging();
+        // Live, without a reload: the flag decides NEW injections only, so no
+        // tab is touched here (see the "applies after reload" note above).
+        __acSetNoJsApi(!!((changes.advOpts.newValue || {}).noJsApi));
       }
     });
   } catch(e) {}
-  // Safety net: if the read never resolves, stop buffering (keeps current flag).
-  setTimeout(() => { if (!__acLogApplied) { __acLogApplied = true; __acApplyLogging(); } }, 500);
+  // Safety net: if the read never resolves, stop buffering (keeps current flag)
+  // and release the queued injection calls (AC_NOJS_API keeps its default OFF,
+  // so a hung storage read behaves exactly like the option being off).
+  setTimeout(() => { if (!__acLogApplied) { __acLogApplied = true; __acApplyLogging(); } __acSetNoJsApi(AC_NOJS_API); }, 500);
 
   // AC-MV3 DIAG (2026-08-05): SW session start — distinguishes a fresh SW
   // instance from a long-lived one in the [AC-SW] state log (degradation
@@ -324,7 +466,7 @@
   // <script> tags (shared global lexical environment).
   //
   // Regenerate sw_core_bundle.js after editing any core file:
-  //   $f=@('sw_prelude.js','file67.js','file91.js','file10.js','file32.js','file17.js','file13.js','file34_mv3.js','file56.js','file57.js','file74.js','file47.js','file73.js','file70.js','file25.js','file8.js','file95.js','file15.js','file48.js','file77.js','file37.js','file3.js','file24.js','file18.js','file41.js','file45.js','file50.js','file52.js','file59.js','file89.js','file93.js','file62_mv3.js','mv3_native_shim.js','file26.js','file49.js'); $o=foreach($x in $f){";`n/* ===== $x ===== */`n"+(Get-Content -Raw $x)}; Set-Content sw_core_bundle.js $o -Encoding utf8 -NoNewline
+  //   $f=@('sw_prelude.js','file67.js','file91.js','file10.js','file32.js','file17.js','file13.js','file34_mv3.js','file56.js','file57.js','file74.js','file47.js','file73.js','file70.js','file25.js','file8.js','file95.js','file15.js','file48.js','file77.js','file37.js','file3.js','file24.js','file18.js','file41.js','file45.js','file50.js','file52.js','file59.js','file89.js','file93.js','file62_mv3.js','mv3_native_shim.js','file26.js','file49.js'); $o=foreach($x in $f){";`n/* ===== $x ===== */`n"+(Get-Content -Raw $x)}; [IO.File]::WriteAllText("$PWD\sw_core_bundle.js",$o,(New-Object System.Text.UTF8Encoding $false))
   // NOTE: file77.js MUST stay right after file48.js (its _Yh/userAPI needs
   // file48's top-level let; _Yh is a TDZ top-level let of file48). file26.js
   // (menu renderer) + file49.js (saveUrl) come LAST — they use _cu/_Lk from
@@ -530,25 +672,337 @@
   // ...chrome-extension://..., NO blob:) — so blob: module loads were
   // rejected even on pages without their own CSP (info.cern.ch). Relax the
   // default USER_SCRIPT world CSP once to allow blob:/data: (needed for
-  // import and z-bundle evals). configureWorld is per-extension, one call.
+  // import and z-bundle evals) AND enable messaging APIs (USER_SCRIPT world ->
+  // chrome.runtime.sendMessage / connect -> runtime.onUserScriptMessage /
+  // onUserScriptConnect). This replaces the old window.postMessage bridge, which
+  // any web page could also post into (2026-12-28).
+  // configureWorld is per-extension; both properties are set in ONE call.
   let __acWorldConfigured = false;
+  let __acWorldPromise = null;
   /**
-   * Relax the USER_SCRIPT world CSP once (per extension) to allow blob:/data:
-   * module loads (ACtl.import / getFile('module')).
+   * Configure the USER_SCRIPT world (CSP + messaging). Safe to call from every
+   * execute path: the shared promise is awaited; the configured flag is set
+   * only AFTER configureWorld resolves, so a transient failure is retried.
+   * @returns {Promise<void>}
    */
   function __acEnsureWorld() {
-    if (__acWorldConfigured) return;
-    __acWorldConfigured = true;
+    if (__acWorldConfigured) return Promise.resolve();
+    if (__acWorldPromise) return __acWorldPromise;
     try {
       if (chrome.userScripts && chrome.userScripts.configureWorld) {
-        chrome.userScripts.configureWorld({
-          csp: "script-src 'self' 'wasm-unsafe-eval' blob: data:; object-src 'self'"
-        }).then(() => console.log("[AC-MV3] userScripts world CSP relaxed (blob:/data: for import)")).catch(e => {
+        __acWorldPromise = chrome.userScripts.configureWorld({
+          // 'unsafe-eval' is scoped to the isolated USER_SCRIPT world (the page
+          // cannot reach it): z-bundle functions (J/C/K) are evaluated there
+          // with window.FN (eval). Without it every z-bundle API call fails.
+          csp: "script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval' blob: data:; object-src 'self'",
+          messaging: true
+        }).then(() => {
+          __acWorldConfigured = true;
+          __acWorldPromise = null;
+          console.log("[AC-MV3] userScripts world configured (csp + messaging)");
+        }, (e) => {
+          __acWorldPromise = null;
           console.warn("[AC-MV3] configureWorld failed:", e && e.message);
+          throw e;
         });
+        return __acWorldPromise;
       }
     } catch (e) { console.warn("[AC-MV3] configureWorld threw:", e && e.message); }
+    // API not available (toggle off) — nothing to configure now; do not set
+    // the flag so a later call configures once the API exists.
+    return Promise.resolve();
   }
+
+  // ======== USER_SCRIPT <-> SW PRIVATE MESSAGING (2026-12-28) ========
+  // The USER_SCRIPT world talks to the SW ONLY through chrome.runtime.sendMessage
+  // and a private port (chrome.runtime.connect). Neither channel is reachable
+  // from a web page: the page cannot call chrome.runtime.* and the dedicated
+  // runtime.onUserScriptMessage / onUserScriptConnect events accept only user
+  // scripts of this extension. Values cross as tagged JSON (chrome messaging is
+  // JSON, not structured clone) — undefined/NaN/Date/Map/Set survive.
+  /**
+   * Encode a value for chrome.runtime messaging (JSON). Tagged sentinels for
+   * values JSON cannot carry (undefined, NaN/Infinity/-0, bigint, Date, RegExp,
+   * Map, Set). Plain JSON data passes through unchanged.
+   * @param {*} v
+   * @returns {*}
+   */
+  function __acEncVal(v, seen) {
+    const T = "\u0000acT";
+    if (v === undefined) { const o = {}; o[T] = "u"; return o; }
+    if (v === null) return null;
+    const t = typeof v;
+    if (t === "string" || t === "boolean") return v;
+    if (t === "number") {
+      if (v !== v) { const o = {}; o[T] = "NaN"; return o; }
+      if (v === Infinity) { const o = {}; o[T] = "Inf"; return o; }
+      if (v === -Infinity) { const o = {}; o[T] = "-Inf"; return o; }
+      if (v === 0 && 1 / v === -Infinity) { const o = {}; o[T] = "-0"; return o; }
+      return v;
+    }
+    if (t === "bigint") { const o = {}; o[T] = "b"; o.v = v.toString(); return o; }
+    if (t === "function" || t === "symbol") { const o = {}; o[T] = "x"; return o; }
+    seen = seen || [];
+    if (seen.indexOf(v) !== -1) throw new Error("circular value");
+    if (Array.isArray(v)) {
+      seen.push(v);
+      const a = new Array(v.length);
+      for (let i = 0; i < v.length; i++) a[i] = __acEncVal(v[i], seen);
+      seen.pop();
+      return a;
+    }
+    if (v instanceof Date) { const o = {}; o[T] = "d"; o.v = v.getTime(); return o; }
+    if (v instanceof RegExp) { const o = {}; o[T] = "r"; o.s = v.source; o.f = v.flags; return o; }
+    if (v instanceof Map) {
+      seen.push(v);
+      const o = {}; o[T] = "m"; o.v = [];
+      v.forEach((val, k) => { o.v.push([__acEncVal(k, seen), __acEncVal(val, seen)]); });
+      seen.pop();
+      return o;
+    }
+    if (v instanceof Set) {
+      seen.push(v);
+      const o = {}; o[T] = "s"; o.v = [];
+      v.forEach((val) => { o.v.push(__acEncVal(val, seen)); });
+      seen.pop();
+      return o;
+    }
+    seen.push(v);
+    const out = {};
+    for (const k in v) {
+      if (Object.prototype.hasOwnProperty.call(v, k)) {
+        Object.defineProperty(out, k, { value: __acEncVal(v[k], seen), enumerable: true, writable: true, configurable: true });
+      }
+    }
+    seen.pop();
+    return out;
+  }
+  /**
+   * Decode a value encoded by __acEncVal. Arrays are decoded in place.
+   * @param {*} v
+   * @returns {*}
+   */
+  function __acDecVal(v) {
+    const T = "\u0000acT";
+    if (v === null || typeof v !== "object") return v;
+    if (Array.isArray(v)) {
+      for (let i = 0; i < v.length; i++) v[i] = __acDecVal(v[i]);
+      return v;
+    }
+    const tag = v[T];
+    if (typeof tag === "string") {
+      if (tag === "u") return undefined;
+      if (tag === "NaN") return NaN;
+      if (tag === "Inf") return Infinity;
+      if (tag === "-Inf") return -Infinity;
+      if (tag === "-0") return -0;
+      if (tag === "b") { try { return BigInt(v.v); } catch (e) { return 0; } }
+      if (tag === "d") return new Date(v.v);
+      if (tag === "r") return new RegExp(v.s, v.f);
+      if (tag === "m") { const m = new Map(); (v.v || []).forEach(p => m.set(__acDecVal(p[0]), __acDecVal(p[1]))); return m; }
+      if (tag === "s") { const s = new Set(); (v.v || []).forEach(x => s.add(__acDecVal(x))); return s; }
+      if (tag === "x") return undefined;
+    }
+    const out = {};
+    for (const k in v) {
+      if (Object.prototype.hasOwnProperty.call(v, k)) {
+        Object.defineProperty(out, k, { value: __acDecVal(v[k]), enumerable: true, writable: true, configurable: true });
+      }
+    }
+    return out;
+  }
+  /**
+   * Wrap a user-script response in a JSON-safe envelope.
+   * @param {*} resp
+   * @returns {object}
+   */
+  function __acUsWrap(resp) {
+    try { return { __acUsRes: 1, v: __acEncVal(resp) }; }
+    catch (e) { return { __acUsRes: 1, e: String(e && e.message || e) }; }
+  }
+  /**
+   * The USER_SCRIPT proxy expects the exec user function result / mainWorld
+   * result as an encoded envelope. file42 decodes execUserFuncResult.enc with the
+   * same tagged format (decoder duplicated in file42).
+   */
+
+  // Pending execUserFunc results: id -> { tabId, frameId, timer }.
+  const __acUsExecPending = new Map();
+  // Private event ports from USER_SCRIPT worlds: "tabId:frameId" -> Set<Port>.
+  const __acUserPorts = new Map();
+  /**
+   * Route an ACtl.* request coming from a USER_SCRIPT world to the existing
+   * bundle handler (_Yh -> W). The sender's tab is the same sender.tab Chrome
+   * supplies for content-script messages; scriptId/targetTabs/trigInstId were
+   * embedded in the SW-generated wrapper closure (never trusted from a page).
+   * @param {object} m
+   * @param {object} sender
+   * @param {function} send
+   */
+  function __acHandleUserApi(m, sender, send) {
+    let finished = false;
+    let counted = false;
+    const finish = (resp) => {
+      if (finished) return;
+      finished = true;
+      if (counted) { counted = false; try { --_rk; } catch (e) {} }
+      try { send(resp); } catch (e) {}
+    };
+    if (!m || !Array.isArray(m.props) || typeof m.props[0] !== "string") { finish({ error: "ACtl: bad request" }); return; }
+    // sender.tab is the normal Chrome path; fall back to the tabId/frameId
+    // embedded by the SW in the wrapper closure (never from the page).
+    const tabId = (sender && sender.tab && sender.tab.id) || (typeof m.tabId === "number" ? m.tabId : 0);
+    if (!tabId) { finish({ error: "ACtl: no tab" }); return; }
+    let tab = sender && sender.tab;
+    if (!tab) {
+      try { tab = (typeof _Yp !== "undefined" && _Yp[tabId]) || null; } catch (e) { tab = null; }
+      if (!tab) tab = { id: tabId };
+    }
+    const req = {
+      type: "userAPI",
+      scriptId: typeof m.scriptId === "string" ? m.scriptId : "",
+      props: m.props,
+      args: Array.isArray(m.args) ? m.args : [],
+      targetTabs: m.targetTabs === undefined ? null : m.targetTabs,
+      trigInstId: typeof m.trigInstId === "string" ? m.trigInstId : ""
+    };
+    try { ++_rk; counted = true; } catch (e) {}
+    if (typeof _Yh !== "function") { finish({ error: "ACtl: handler not ready" }); return; }
+    try {
+      _Yh(req, tab)((resp) => finish(resp));
+    } catch (e) {
+      finish({ error: "ACtl: " + String(e && e.message || e) });
+    }
+  }
+  /**
+   * Route a runInPageCtx MAIN-world request from a USER_SCRIPT world through
+   * chrome.userScripts/scripting (same path as the old execMainWorld branch,
+   * but the response goes back privately via sendResponse).
+   * @param {object} m {__acUs:"mainWorld", code}
+   * @param {object} sender
+   * @param {function} send
+   */
+  function __acHandleUserMainWorld(m, sender, send) {
+    // AC-MV3 (2026-12-31): "Disable page scripting (JS API)" — this channel is
+    // runInPageCtx from a USER_SCRIPT world, i.e. code running in the PAGE.
+    // Refused while the option is on (ONE marker line); the error travels in
+    // the same envelope as every other failure of this channel (__acUsWrap).
+    // Checked FIRST: a deferred call must not have touched anything yet.
+    if (__acJsApiGate('userMainWorld',
+        () => __acHandleUserMainWorld(m, sender, send),
+        () => send(__acUsWrap({ error: AC_NOJS_API_ERR })))) return;
+    const tabId = (sender && sender.tab && sender.tab.id) ? sender.tab.id : (typeof m.tabId === "number" ? m.tabId : 0);
+    const frameId = (sender && typeof sender.frameId === "number") ? sender.frameId : (typeof m.frameId === "number" ? m.frameId : 0);
+    if (!tabId || typeof m.code !== "string") { send(__acUsWrap({ error: "no tab or code" })); return; }
+    const injectDetails = frameId ? { frameIds: [frameId] } : {};
+    const wrapped = "try{" + m.code + "\n}catch(e){({__acError:String(e&&e.message||e)})}";
+    if (!self.__acMainWorldChain) self.__acMainWorldChain = Promise.resolve();
+    self.__acMainWorldChain = self.__acMainWorldChain.then(() => new Promise((res) => {
+      let done = false;
+      const fin = (val) => { if (done) return; done = true; send(val); try { res(); } catch (e) {} };
+      try {
+        __acInjectCode(tabId, wrapped, injectDetails, (results) => {
+          const r = results && results[0];
+          try { console.warn('[AC-MV3-EXEC-MAIN] res=' + (r && r.__acError ? 'ERR ' + String(r.__acError).slice(0, 120) : typeof r) + ' frame=' + frameId); } catch (e) {}
+          if (r && r.__acError) fin(__acUsWrap({ error: String(r.__acError) }));
+          else fin(__acUsWrap({ result: r }));
+        });
+        setTimeout(() => fin(__acUsWrap({ error: "runInPageCtx: injection timeout" })), 8000);
+      } catch (e) { fin(__acUsWrap({ error: String(e && e.message || e) })); }
+    })).catch(() => {});
+  }
+  /**
+   * Register the dedicated USER_SCRIPT messaging events. These events are
+   * delivered ONLY for messages sent by user scripts of this extension; web
+   * pages cannot reach them.
+   */
+  function __acRegisterUserScriptMessaging() {
+    try {
+      if (chrome.runtime.onUserScriptMessage && chrome.runtime.onUserScriptMessage.addListener) {
+        chrome.runtime.onUserScriptMessage.addListener((m, sender, sendRes) => {
+          if (!m || typeof m !== "object" || typeof m.__acUs !== "string") return;
+          if (m.__acUs === "api") {
+            if (m.reqId) {
+              __acHandleUserApi(m, sender, (resp) => { try { sendRes(__acUsWrap(resp)); } catch (e) {} });
+            } else {
+              __acHandleUserApi(m, sender, () => { try { sendRes(__acUsWrap(null)); } catch (e) {} });
+            }
+            return true;
+          }
+          if (m.__acUs === "mainWorld") {
+            __acHandleUserMainWorld(m, sender, (resp) => { try { sendRes(resp); } catch (e) {} });
+            return true;
+          }
+          if (m.__acUs === "execResult") {
+            const id = typeof m.id === "string" ? m.id : "";
+            const p = id && __acUsExecPending.get(id);
+            if (p) {
+              // AC-MV3 (2026-12-28): presence must be tested with
+              // Number.isInteger, not truthiness — `p.tabId && sender.tab.id`
+              // silently SKIPPED the mismatch check when a value was missing
+              // (0/undefined), and the frame check was skipped unless
+              // sender.frameId happened to be a number. A USER_SCRIPT world
+              // could otherwise settle another frame's pending entry. The
+              // pending entry always carries integers (execUserFunc registers
+              // tabId/frameId from the SW-generated context), so a sender
+              // without them is not the frame that was promised → drop.
+              const sTab = (sender && sender.tab && Number.isInteger(sender.tab.id)) ? sender.tab.id : null;
+              const sFrame = (sender && Number.isInteger(sender.frameId)) ? sender.frameId : null;
+              if (Number.isInteger(p.tabId) && sTab !== p.tabId) {
+                try { console.warn("[AC-MV3] execResult tab mismatch dropped id=" + id + " want=" + p.tabId + " got=" + sTab); } catch (e) {}
+                return;
+              }
+              if (Number.isInteger(p.frameId) && sFrame !== p.frameId) {
+                try { console.warn("[AC-MV3] execResult frame mismatch dropped id=" + id + " want=" + p.frameId + " got=" + sFrame); } catch (e) {}
+                return;
+              }
+              __acUsExecPending.delete(id);
+              try { clearTimeout(p.timer); } catch (e) {}
+              try {
+                chrome.tabs.sendMessage(p.tabId, { type: "execUserFuncResult", id: id, enc: m.body }, { frameId: p.frameId }, () => { try { void chrome.runtime.lastError; } catch (e) {} });
+              } catch (e) {}
+            }
+            return;
+          }
+        });
+      }
+    } catch (e) { console.warn("[AC-MV3] onUserScriptMessage register failed:", e && e.message); }
+    try {
+      if (chrome.runtime.onUserScriptConnect && chrome.runtime.onUserScriptConnect.addListener) {
+        chrome.runtime.onUserScriptConnect.addListener((port) => {
+          if (!port || port.name !== "ac-us-evt") return;
+          let portKey = null;
+          let attachedSet = null;
+          const attach = (tabId, frameId) => {
+            if (portKey || !tabId) return;
+            portKey = tabId + ":" + (frameId || 0);
+            let set = __acUserPorts.get(portKey);
+            if (!set) { set = new Set(); __acUserPorts.set(portKey, set); }
+            attachedSet = set;
+            set.add(port);
+            port.onDisconnect.addListener(() => {
+              try { attachedSet.delete(port); if (!attachedSet.size) __acUserPorts.delete(portKey); } catch (e) {}
+            });
+          };
+          const sTab = port.sender && port.sender.tab ? port.sender.tab.id : 0;
+          const sFrame = port.sender && typeof port.sender.frameId === "number" ? port.sender.frameId : 0;
+          if (sTab) attach(sTab, sFrame);
+          port.onMessage.addListener((m) => {
+            if (!m || typeof m !== "object") return;
+            if (!portKey && typeof m.tabId === "number") attach(m.tabId, typeof m.frameId === "number" ? m.frameId : 0);
+            if (m.kind === "api") {
+              __acHandleUserApi(m, port.sender, (resp) => {
+                if (!m.reqId) return;
+                try { port.postMessage({ kind: "apiRes", reqId: m.reqId, resp: __acUsWrap(resp) }); } catch (e) {}
+              });
+            }
+          });
+        });
+      }
+    } catch (e) { console.warn("[AC-MV3] onUserScriptConnect register failed:", e && e.message); }
+  }
+  __acRegisterUserScriptMessaging();
+  try { __acEnsureWorld().catch(e => console.warn("[AC-MV3] startup configureWorld failed:", e && e.message)); } catch (e) {}
 
   // ======== ACTION QUEUE WATCHDOG (2026-08-02) ========
   // Monitors the action queue (_2y) for stuck items. If no "OK" log for >5s
@@ -2512,7 +2966,53 @@
   const MIN_PING_INTERVAL = 2000; // min 2s between pings
 
   // Cached "userScripts toggle is off" for execUserFunc (fail fast, no retries).
+  // AC-MV3 hardening (2026-12-28): the latch used to be PERMANENT for
+  // the SW lifetime and was set by a loose regex that also matched a
+  // chrome.userScripts.configureWorld rejection — one transient failure
+  // disabled every execUserFunc until an SW restart. Now: only a message that
+  // really proves the toggle is off counts, it must repeat (__acExecUsFailStreak
+  // reaches 2) before latching, a successful execute clears it, and a latch
+  // never outlives __acExecUsFailTtlMs (a retry is then allowed; the existing
+  // 3 s SW ack timeout still bounds the action queue).
+  // AC-MV3 (2026-12-29): the streak is keyed by the CONTEXT that
+  // produced the rejection — "tabId:frameId". Chrome also refuses
+  // userScripts.execute with "'userScripts.execute' is not available in this
+  // context." on pages where user scripts simply cannot run (toggle ON), so
+  // strikes from one tab must never complete another tab's streak: two
+  // strikes from the SAME context are required, and any successful execute
+  // clears every strike (a success disproves the extension-wide toggle).
   let __acExecUsFailed = false;
+  let __acExecUsFailStreak = {}; // "tabId:frameId" → consecutive toggle-off strikes
+  let __acExecUsFailedAt = 0;
+  const __acExecUsFailTtlMs = 60000;
+
+  /**
+   * Does a userScripts rejection message actually prove the "Allow user
+   * scripts" toggle is OFF? Chrome's wording mentions user scripts; a
+   * configureWorld rejection (world properties / CSP) does NOT prove it and
+   * must not latch the flag (2026-12-28).
+   * @param {string} m — the rejection text
+   * @returns {boolean}
+   */
+  function __acUsToggleOffMsg(m) {
+    const s = String(m || "");
+    if (!s) return false;
+    if (/configureworld|worldproperties|world propert/i.test(s)) return false;
+    // AC-MV3 (2026-12-29): the wording Chrome Dev 162.0.8222.0 ACTUALLY
+    // produces when "Allow user scripts" is OFF — captured live in the SW
+    // (Test/cdp_v7_toggle_test.js, Test/LIVE-BASELINE.md §9):
+    //     'userScripts.execute' is not available in this context.
+    // Compared as an EXACT literal on purpose: Chrome reuses the phrase "is
+    // not available in this context" for contexts where user scripts cannot
+    // run even with the toggle ON, so only this verbatim sentence counts as
+    // proof — a loose regex would let unrelated text latch the flag. The
+    // generic branch below STAYS: other Chrome versions word toggle-off
+    // differently, and the per-context streak keying (see the latch above)
+    // absorbs the cross-context risk this wording brings.
+    if (s === "'userScripts.execute' is not available in this context.") return true;
+    return /allow user scripts/i.test(s) ||
+      (/(user\s?scripts?|userscripts)/i.test(s) && /(not enabled|not granted|has not been granted|not allowed|disabled|denied|permission|enable|requires)/i.test(s));
+  }
 
   // ======== EXECUSERFUNC DEDUP (LRU) ========
   // Two-tier dedup to prevent multiple script executions from the same trigger:
@@ -2593,8 +3093,26 @@
     }
   }
 
-  chrome.runtime.onMessage.addListener((msg, sender, sendRes) => {
+  // AC-MV3 (2026-12-31): NAMED so a DEFERRED injection call can be replayed
+  // (see __acJsApiGate): the replay re-enters this listener with the same
+  // (msg, sender, sendRes), which is exactly how Chrome delivered it — every
+  // branch above the gate is a pure comparison, so re-entry is idempotent and
+  // the gate is the only thing that can defer.
+  const __acOnRuntimeMessage = (msg, sender, sendRes) => {
     if (msg._sw) return false;
+
+    // AC-MV3 (2026-12-28): everything below trusts the message
+    // (postMsg/postWithCb reach the native, execUserFunc/execMainWorld run
+    // caller-chosen code, acPopupResult carries a dialog answer, …) but the
+    // channel itself is open to ANY other installed extension — the extension
+    // id is fixed in manifest.json, so extension→extension messaging needs no
+    // permission. Authenticate the sender: a message whose sender.id exists
+    // and is not our own id is ignored (return false — other listeners still
+    // see it). Messages with no sender.id (SW-side paths) keep working.
+    if (sender && typeof sender.id === "string" && sender.id !== chrome.runtime.id) {
+      try { console.warn("[AC-MV3] runtime message from foreign extension ignored cmd=" + (msg && (msg.cmd || msg.type))); } catch (e) {}
+      return false;
+    }
 
     // AC-MV3 FIX (2026-08-02, round 7): DO NOT handle userAPI here!
     // The bundle's file48 registers `_Yk.runtime.onMessage.addListener`
@@ -2658,6 +3176,15 @@
     // CSP sites. Remaining limit: eval() INSIDE the user function in MAIN
     // world is still cut by page CSP without unsafe-eval (same as MV2).
     if (msg.type === "execMainWorld") {
+      // AC-MV3 (2026-12-31): "Disable page scripting (JS API)" — the acMainWorld
+      // relay from file42 injects into the page's MAIN world, so the option
+      // refuses it (ONE marker line, error text "JS API disabled by option").
+      // Refused at the TOP of the branch, before any target/frame is resolved:
+      // a call that is only DEFERRED (the advOpts read has not resolved yet)
+      // must not have touched anything, or the replay would double-count.
+      if (__acJsApiGate('execMainWorld',
+          () => __acOnRuntimeMessage(msg, sender, sendRes),
+          () => sendRes({ error: AC_NOJS_API_ERR })) ) return true;
       const tabId = sender && sender.tab ? sender.tab.id : 0;
       if (!tabId || typeof msg.code !== "string") { sendRes({ error: "no tab or code" }); return true; }
       // AC-MV3 FIX (2026-08-12, FEATURES-MV3.md §7-5 follow-up): runInPageCtx
@@ -2671,8 +3198,9 @@
       const injectDetails = frameId ? { frameIds: [frameId] } : {};
       // AC-MV3 DIAG (round 16f): log what actually goes into the MAIN world
       // and what comes back — the RIPC res "ok" is silent even when the
-      // injection fails (sendRes({result:undefined})), so a missing
-      // [AC-MV3-PROXY] init must be correlated with the real result.
+      // injection fails (sendRes({result:undefined})), so these two lines are
+      // the ONLY view of the injection: the proxy's own [AC-MV3-PROXY] init
+      // log was removed 2026-12-28 (see the note in the {code} branch below).
       try { console.warn('[AC-MV3-EXEC-MAIN] code=' + String(msg.code).slice(0, 150) + ' frame=' + frameId); } catch (e) {}
       // Wrap in try/catch: userScripts.execute rejects the promise when the
       // script throws (and __acInjectCode would swallow it) — catching turns
@@ -2692,13 +3220,26 @@
           else sendRes({ result: r });
           res();
         });
-      }));
+      })).catch(() => {});
       return true;
     }
 
     // file42.js fell back from eval (page CSP forbids it) — run the code in
-    // the USER_SCRIPT world via chrome.userScripts, bridge ACtl via postMessage.
+    // the USER_SCRIPT world via chrome.userScripts; ACtl uses private runtime
+    // messaging (onUserScriptMessage + port), never window.postMessage.
     if (msg.type === "execUserFunc") {
+      // AC-MV3 (2026-12-31): "Disable page scripting (JS API)" — refuse BEFORE
+      // anything else runs (and therefore before the userScripts fast-fail
+      // block below): while the advOpts read is in flight the call is only
+      // DEFERRED, and a deferral that had already acquired the dedup key would
+      // answer its own replay with `dedup`. Answered exactly like the
+      // userScripts-unavailable block below does — sendRes({error}) + true.
+      // The wording deliberately says nothing about user scripts: file42's
+      // __acUsToggleOff must not read a refusal as proof the "Allow user
+      // scripts" toggle is off (mh_test B73 pins that).
+      if (__acJsApiGate('execUserFunc',
+          () => __acOnRuntimeMessage(msg, sender, sendRes),
+          () => sendRes({ error: AC_NOJS_API_ERR })) ) return true;
       const tabId = sender && sender.tab ? sender.tab.id : 0;
       // AC-MV3 FIX (2026-08-10, FEATURES-MV3.md §7-5): runInFrames — execute in the
       // SENDER's frame, not always frame 0. file42 in a subframe → FN → SW →
@@ -2760,30 +3301,73 @@
           } catch(e) { console.warn("[AC-MV3] _Gf heal failed:", e.message); }
         }
       }
-      if (__acExecUsFailed || !(chrome.userScripts && chrome.userScripts.execute)) {
-        // Cached failure (toggle off) — fail fast, no fragile retries.
+      // AC-MV3 (2026-12-28): fast-fail only while a confirmed toggle-off
+      // latch is fresh; when it expires the call is tried again (the 3 s ack
+      // timeout below still releases the action queue), and a missing API
+      // always fails fast.
+      const __acUsApi = !!(chrome.userScripts && chrome.userScripts.execute);
+      if (__acUsApi && __acExecUsFailed && (Date.now() - __acExecUsFailedAt) < __acExecUsFailTtlMs) {
+        sendRes({ error: "userScripts API unavailable — enable 'Allow user scripts' on chrome://extensions (Chrome 120+)" });
+        return true;
+      }
+      if (__acExecUsFailed) { __acExecUsFailed = false; __acExecUsFailStreak = {}; }
+      if (!__acUsApi) {
         sendRes({ error: "userScripts API unavailable — enable 'Allow user scripts' on chrome://extensions (Chrome 120+)" });
         return true;
       }
       const jsCode = `
         (function(){
-          // AC-MV3 FIX (2026-08-02): events for ACtl.on() are delivered to
-          // file42 (isolated world), which cannot see window[g] handlers
-          // created HERE in the USER_SCRIPT world — file42 relays every
-          // event via postMessage('acEvt'). Forward to the local handler.
-          // Guarded: jsCode runs once per execUserFunc injection — without a
-          // flag, listeners would accumulate on every script run.
-          if (!window.__acEvtBridge) {
-            window.__acEvtBridge = true;
-            window.addEventListener("message", function(ev) {
-              var d = ev.data;
-              if (d && d.type === "acEvt" && d.funcName) {
-                if (d.del) { try { delete window[d.funcName]; } catch(e) {} return; }
-                var h = window[d.funcName];
-                if (h) { try { h(d.event); } catch(e) {} }
+          // AC-MV3 (2026-12-28): tagged codec (SW messaging is JSON, not
+          // structured clone). Injected as source so both worlds share the format.
+          var __acEnc = ${__acEncVal.toString()};
+          var __acDec = ${__acDecVal.toString()};
+          var __acCtx = ${JSON.stringify({
+            scriptId: ctx.scriptId || "",
+            targetTabs: ctx.targetTabs === undefined ? null : (ctx.targetTabs || null),
+            trigInstId: ctx.trigInstId || "",
+            tabId: tabId,
+            frameId: frameId
+          })};
+          var __acUnwrap = function(r) {
+            if (r && typeof r === "object" && r.__acUsRes === 1) {
+              if (typeof r.e === "string") throw r.e;
+              return __acDec(r.v);
+            }
+            return r;
+          };
+          // ACtl.on/off events: private port from the USER_SCRIPT world to SW.
+          // Web pages cannot reach chrome.runtime.connect / onUserScriptConnect.
+          // Created lazily on the first ACtl.on(); survives SW restarts (reconnect).
+          window.__acEvtPort = window.__acEvtPort || null;
+          var __acEnsureEvtPort = function() {
+            if (window.__acEvtPort) return window.__acEvtPort;
+            var p = chrome.runtime.connect({ name: "ac-us-evt" });
+            window.__acEvtPort = p;
+            p.onMessage.addListener(function(m) {
+              if (!m || typeof m !== "object") return;
+              if (m.kind === "evt") {
+                if (m.funcName && m.del === 1) { try { delete window[m.funcName]; } catch(e) {} return; }
+                var h = m.funcName ? window[m.funcName] : null;
+                if (h) { try { h(m.event); } catch(e) {} }
+                return;
+              }
+              if (m.kind === "apiRes") {
+                try {
+                  if (m.resp && typeof m.resp === "object" && typeof m.resp.e === "string") {
+                    console.warn('[AC-MV3] ACtl.on registration error: ' + m.resp.e);
+                    return;
+                  }
+                  var r = m.resp && typeof m.resp === "object" && m.resp.__acUsRes === 1 ? __acDec(m.resp.v) : null;
+                  if (r && r.error) console.warn('[AC-MV3] ACtl.on registration error: ' + r.error);
+                } catch(e) {}
               }
             });
-          }
+            p.onDisconnect.addListener(function() {
+              if (window.__acEvtPort === p) window.__acEvtPort = null;
+              try { void chrome.runtime.lastError; } catch(e) {}
+            });
+            return p;
+          };
           // AC-MV3 FIX (2026-08-02, round 8): FN (eval) must exist in the
           // USER_SCRIPT world too — the runInPageCtx file branch evaluates
           // z-bundles INSIDE a callback that runs here, but file42's FN
@@ -2799,8 +3383,8 @@
           // file42: (url[,again]) → script src; (func|{code}) → inline
           // script element (MAIN world — DOM is shared across worlds).
           // The W() FUNC branch additionally uses the 'funcExecLstnr' name
-          // + postMessage roundtrip — both work because window.postMessage
-          // crosses worlds (like the acEvt/acUserApi bridge).
+          // + a MAIN-world window.postMessage roundtrip (MAIN is the page's
+          // own world; no extension privilege crosses it).
           window.__acRipc || (window.__acRipc = {});
           // AC-MV3 FIX (2026-08-02, round 15): W()'s FUNC branch defines a
           // MAIN-world global ('var m = fn') via ASYNC userScripts.execute,
@@ -2852,25 +3436,46 @@
               c = c || function(){};
               if (g) { if (window.__acRipc[g]) return c({}); window.__acRipc[g] = true; }
               var rid = "__acm_" + Math.random().toString(36).slice(2);
-              var hnd = function(ev) {
-                var d = ev.data;
-                if (d && d.type === "acMainWorldRes" && d.id === rid) {
-                  window.removeEventListener("message", hnd);
-                  // AC-MV3 DIAG (round 16e): did the MAIN injection complete?
-                  try { console.warn('[AC-MV3-RIPC] res id=' + rid + (d.error ? ' err=' + d.error : ' ok')); } catch (e) {}
-                  // AC-MV3 round 15: this injection finished — release any
-                  // buffered {funcName} postMessage for the pending var.
-                  if (window.__acPendingVar && window.__acPendingVar.rid === rid) {
-                    try { console.warn('[AC-MV3-RIPC] flush N=' + window.__acPendingVar.name); } catch (e) {}
-                    window.__acFlushVarQueue();
-                  }
-                  if (d.error) { if (g) delete window.__acRipc[g]; c({ error: d.error }); }
-                  else c(d.result || {});
-                }
-              };
-              window.addEventListener("message", hnd);
+              // AC-MV3 (2026-12-28): MAIN-world injection is requested from
+              // the SW via chrome.runtime.sendMessage (onUserScriptMessage),
+              // NOT via window.postMessage(acMainWorld), which the page can read.
+              // AC-MV3 (2026-12-28): the per-call token minted by the
+              // caller (W()'s runInPageCtx FUNC branch in file77) crosses to
+              // the MAIN world ONLY inside the injected code — this
+              // chrome.runtime message is invisible to the page and carries NO
+              // token field (the acN one carried here until 2026-12-29 was
+              // dead: __acHandleUserMainWorld reads only code/tabId/frameId),
+              // and the {funcName,args} invoke a page can post carries none
+              // either, so K never travels on a channel where the page could
+              // read it before the answer is made. ONE token channel: the
+              // {code,acN} argument of runInPageCtx — its acN is baked into
+              // src by the {code} branch below (__acMsgNonce).
               var run = function(src) {
-                window.postMessage({ type: "acMainWorld", id: rid, code: src }, "*");
+                try {
+                  chrome.runtime.sendMessage({ __acUs: "mainWorld", code: src, tabId: __acCtx.tabId, frameId: __acCtx.frameId }, function(resp) {
+                    try {
+                      if (chrome.runtime.lastError) {
+                        if (g) delete window.__acRipc[g];
+                        c({ error: String(chrome.runtime.lastError.message || chrome.runtime.lastError) });
+                        return;
+                      }
+                      resp = __acUnwrap(resp);
+                      // AC-MV3 DIAG (round 16e): did the MAIN injection complete?
+                      try { console.warn('[AC-MV3-RIPC] ' + (resp && resp.error ? 'err ' + resp.error : 'ok')); } catch (e) {}
+                      // AC-MV3 round 15: this injection finished — release any
+                      // buffered {funcName} postMessage for the pending var.
+                      if (window.__acPendingVar && window.__acPendingVar.rid === rid) {
+                        try { console.warn('[AC-MV3-RIPC] flush N=' + window.__acPendingVar.name); } catch (e) {}
+                        window.__acFlushVarQueue();
+                      }
+                      if (resp && resp.error) { if (g) delete window.__acRipc[g]; c({ error: resp.error }); }
+                      else c((resp && resp.result) || {});
+                    } catch(e) { c({ error: String(e && e.message || e) }); }
+                  });
+                } catch (e) {
+                  if (g) delete window.__acRipc[g];
+                  c({ error: String(e && e.message || e) });
+                }
               };
               if (typeof e === "string") {
                 try {
@@ -2902,12 +3507,27 @@
                 // win the channel race). c({}) = ack immediately; the
                 // result comes from the proxy.
                 if (g === "funcExecLstnr") {
-                  window.removeEventListener("message", hnd);
                   c({});
                   return;
                 }
                 run("(" + e + ")()");
               } else if (e && typeof e.code === "string") {
+                // AC-MV3 LEGACY (marked 2026-12-31, the 2026-12-28 case notes, item 8):
+                // NO SHIPPED CALLER REACHES THIS BRANCH ANYMORE. W()'s FUNC
+                // branch (file77) now builds ONE self-contained IIFE string (it carries its own
+                // __acEnc/__acDec copies) and takes the value back as the injection's completion
+                // value, so nothing posts "var m = <fn>" since that rework, and the
+                // funcExecLstnr installer is no-oped above. The proxy below therefore has no
+                // producer in this build.
+                // KEPT ON PURPOSE: it is the only place in this build that still documents the
+                // {funcName,args} -> {response,funcName} contract that W()'s callback runner
+                // (listener B) understands, and the only injection that can answer that message
+                // from the same MAIN-world context. What would have to come back for it to run:
+                // a caller posting {code:"var <name> = <function source>"} (the W() FUNC branch
+                // of 2026-12-29) — and with it the {funcName,args} post a page could make itself,
+                // which the 2026-12-31 rework removed, because acN only authenticates the REPLY, never
+                // the invoke. Do not delete it without rewriting the proxy source check in
+                // Test/mh_test.js (B69), which reads exactly this region.
                 // AC-MV3 FIX (2026-08-06, round 16 — FEATURES-MV3.md §7-6, replaces rounds
                 // 12-15): W()'s FUNC branch sends 'var m = <fn>' to define a
                 // MAIN-world global, then IMMEDIATELY posts {funcName:m,args}
@@ -2934,15 +3554,34 @@
                   // jsCode is a TEMPLATE LITERAL — \" collapses to " one
                   // level, so the acProxy literal must DOUBLE-escape them
                   // (\\\" → \" in jsCode → " in the runtime acProxy string).
-                  // AC-MV3 DIAG (round 16e): console.warn in the proxy so the
-                  // page console shows whether the MAIN injection ran, got
-                  // the {funcName} message and answered; source check is
-                  // dropped (cross-world postMessage source mapping is
+                  // AC-MV3 DIAG (round 16e): the proxy's console.warns were
+                  // REMOVED 2026-12-28 (page-side silence is the repo
+                  // convention; an init log carrying K would also hand the
+                  // token to anyone watching the page console). Source check
+                  // stays dropped (cross-world postMessage source mapping is
                   // unreliable MAIN←USER_SCRIPT — the funcName+args+id
                   // contract is unique enough).
+                  // AC-MV3 (2026-12-28, one-way token): K is the
+                  // caller's per-call token (minted by W()'s runInPageCtx
+                  // FUNC branch in file77). It is deliberately NOT required
+                  // in the invoke — the {funcName,args} post is visible to the
+                  // page and a token inside the very post it authenticates is
+                  // copied by any MAIN-world page listener, which could then
+                  // send both the invoke and the reply. K travels only
+                  // inside this injected code and is stamped into the ANSWER
+                  // only (R.acN=K); file77's listener B requires it, so a
+                  // page cannot inject an arbitrary return value (the reply
+                  // cannot be invented by the page). Residual page influence: it may post
+                  // {funcName,args} itself and run the real user function
+                  // with its own args (real function, real result) —
+                  // mitigation, not full closure (pending the return-value
+                  // rework).
+                  var __acMsgNonce = (e && typeof e.acN === "string") ? e.acN : "";
                   var acProxy = "(function(){/*AC-MV3-PROXY*/var N=" + JSON.stringify(mm[1]) +
                     ",F=" + mm[2] +
-                    ";window[N]=F;function H(e){var d=e.data;if(d&&d.funcName===N&&\\\"args\\\"in d){try{console.warn('[AC-MV3-PROXY] msg N='+N+' args='+String(d.args))}catch(z){}window.removeEventListener(\\\"message\\\",H);var o;try{o={result:F.apply(null,d.args||[])}}catch(x){o={error:String(x&&x.message||x)}}var P=function(r){try{window.postMessage({response:r,funcName:N},\\\"*\\\")}catch(z){}};if(o.error)P(o);else if(o.result&&typeof o.result.then===\\\"function\\\")o.result.then(function(v){P({result:v})},function(x2){P({error:String(x2&&x2.message||x2)})});else P(o)}}window.addEventListener(\\\"message\\\",H);try{console.warn('[AC-MV3-PROXY] init N='+N)}catch(z){}void 0})()";
+                    ",K=" + JSON.stringify(__acMsgNonce) +
+                    ";window[N]=F;function H(e){var d=e.data;if(d&&d.funcName===N&&\\\"args\\\"in d){window.removeEventListener(\\\"message\\\",H);var o;try{o={result:F.apply(null,d.args||[])}}catch(x){o={error:String(x&&x.message||x)}}var P=function(r){try{var R={response:r,funcName:N};R.acN=K;window.postMessage(R,\\\"*\\\")}catch(z){}};if(o.error)P(o);else if(o.result&&typeof o.result.then===\\\"function\\\")o.result.then(function(v){P({result:v})},function(x2){P({error:String(x2&&x2.message||x2)})});else P(o)}}window.addEventListener(\\\"message\\\",H);void 0})()";
+                  // K is already inside acProxy (baked above) — run() only ships the code.
                   run(acProxy);
                   // Safety: if acMainWorldRes never arrives, release the
                   // queue after 8s (n()'s delivery timeout is 6s — the retry
@@ -2958,6 +3597,53 @@
                 c({ error: "Invalid runInPageCtx argument" });
               }
             };
+          };
+          var __acResolve = function(h, D, A) {
+            try {
+              if (h && h.error != null) { A(String(h.error)); return; }
+              var l = (h && h.funcCode != null) ? window.FN(h.funcCode)(...((h && h.args) || [])) : (h ? h.result : undefined);
+              var resolveIter = function(v) {
+                if (!v || typeof v !== "object" || !(Symbol.iterator in v)) return v;
+                var ps = [];
+                if (Array.isArray(v)) {
+                  // Plain arrays keep their shape (openURL/getTabIds/...);
+                  // nested {funcCode,args} entries are evaluated in place.
+                  for (var pair of v.entries()) {
+                    var t = pair[0], q = pair[1];
+                    if (q && q.funcCode != null && q.args) {
+                      var val = window.FN(q.funcCode)(...q.args);
+                      if (val && typeof val.then === "function") {
+                        (function(k) { ps.push(val.then(function(x) { v[k] = x; })); })(t);
+                      } else { v[t] = val; }
+                    }
+                  }
+                  if (ps.length) return Promise.all(ps).then(function() { return v; });
+                  return v;
+                }
+                // J(...) iterable map: the old transport converted it via
+                // __post to an array of [key, value] pairs — keep that shape.
+                var arr = [];
+                for (var kv of v) {
+                  var key = kv[0], qv = kv[1];
+                  if (qv && qv.funcCode != null && qv.args) {
+                    var vv = window.FN(qv.funcCode)(...qv.args);
+                    if (vv && typeof vv.then === "function") {
+                      arr.push([key, null]);
+                      (function(slot) { ps.push(vv.then(function(x) { arr[slot][1] = x; })); })(arr.length - 1);
+                    } else arr.push([key, vv]);
+                  } else arr.push([key, qv]);
+                }
+                if (ps.length) return Promise.all(ps).then(function() { return arr; });
+                return arr;
+              };
+              var pr = Promise.resolve(l);
+              pr = pr.then(function(v) {
+                var out = resolveIter(v);
+                if (out && typeof out.then === "function") return out.then(resolveIter);
+                return out;
+              });
+              pr.then(function(v) { D(v); }, function(e) { A(String(e && e.message || e)); });
+            } catch (e) { A(String(e && e.message || e)); }
           };
           var __acActl = new Proxy({}, { get: function(t, p) {
             if (p === "TAB_ID") return ${tabId};
@@ -2979,14 +3665,9 @@
                 window[k] = f[0];
                 f[0] = k;
               }
-              // AC-MV3 FIX (2026-08-02, round 5): ACtl.on's RESULT is a
-              // Promise that resolves when the event fires. A pending
-              // Promise cannot be cloned through postMessage (DataCloneError
-              // in the z-bundle eval), so register the handler fire-and-
-              // forget (local:1 → file42 relay skips the z-bundle eval) and
-              // return the promise DIRECTLY to the script. Events arrive
-              // via file42's acEvt relay → window[g](event) → promise
-              // resolves (real callback functions run here too).
+              // ACtl.on: the event promise lives in THIS world; register the
+              // handler at the SW via the private port (same port delivers the
+              // events later — window.postMessage('acEvt') is gone).
               if (p === "on") {
                 var g = "_evt_" + Math.random().toString(36).slice(2);
                 var cb = (f.length && typeof f[f.length-1] === "function") ? f.pop() : null;
@@ -2998,63 +3679,73 @@
                   };
                 });
                 f.push({ FUNC: g });
-                window.postMessage({ type: "acUserApi", id: "__acreg_" + Math.random().toString(36).slice(2), local: 1, props: [p].concat(f), args: f }, "*");
+                try {
+                  var port = __acEnsureEvtPort();
+                  port.postMessage({
+                    kind: "api", local: 1,
+                    reqId: "__acreg_" + Math.random().toString(36).slice(2),
+                    props: [p].concat(f), args: f,
+                    scriptId: __acCtx.scriptId, targetTabs: __acCtx.targetTabs, trigInstId: __acCtx.trigInstId,
+                    tabId: __acCtx.tabId, frameId: __acCtx.frameId
+                  });
+                } catch (e) {
+                  try { console.warn('[AC-MV3] ACtl.on registration failed: ' + (e && e.message || e)); } catch (z) {}
+                }
                 return pr;
               }
-              // postMessage cannot clone functions — stringify them like
-              // file42's C() proxy does ({FUNC: source}).
+              // messaging is JSON — stringify functions like file42's C() proxy.
               f = f.map(function(h){ return typeof h === "function" ? { FUNC: h + "" } : h; });
               return new Promise(function(D, A) {
                 var rid = "__ac_" + Math.random().toString(36).slice(2);
-                var hnd = function(ev) {
-                  var d = ev.data;
-                  if (d && d.type === "acUserApiRes" && d.id === rid) {
-                    window.removeEventListener("message", hnd);
-                    // AC-MV3 FIX (2026-08-02, round 13): module namespace
-                    // objects cannot cross postMessage — they were stashed
-                    // on window (by __post) and the marker replaced back
-                    // HERE (same USER_SCRIPT world → real object available).
-                    var r = d.result;
-                    if (r && typeof r === "object" && r.__acModule) {
-                      try { r = window[r.__acModule]; } catch(e) {}
-                    }
-                    d.error ? A(d.error) : D(r);
-                  }
-                };
-                window.addEventListener("message", hnd);
-                window.postMessage({ type: "acUserApi", id: rid, props: [p].concat(f), args: f }, "*");
+                try {
+                  chrome.runtime.sendMessage({
+                    __acUs: "api", reqId: rid,
+                    props: [p].concat(f), args: f,
+                    scriptId: __acCtx.scriptId, targetTabs: __acCtx.targetTabs, trigInstId: __acCtx.trigInstId,
+                    tabId: __acCtx.tabId, frameId: __acCtx.frameId
+                  }, function(resp) {
+                    try {
+                      if (chrome.runtime.lastError) {
+                        A(String(chrome.runtime.lastError.message || chrome.runtime.lastError));
+                        return;
+                      }
+                      resp = __acUnwrap(resp);
+                      __acResolve(resp, D, A);
+                    } catch (e) { A(String(e && e.message || e)); }
+                  });
+                } catch (e) { A(String(e && e.message || e)); }
               });
             };
           }});
+          // AC-MV3 (2026-12-28): execUserFunc results return to the SW via
+          // chrome.runtime.sendMessage (onUserScriptMessage) instead of the
+          // window.postMessage('acUserApiRes') the page can read. SW then forwards
+          // the result to file42 over chrome.tabs.sendMessage (private).
           var __post = function(res) {
-            // AC-MV3 FIX (2026-08-02, round 5): z-bundle evaluation
-            // (captureTab → z(J,[map])) attaches a GENERATOR FUNCTION as
-            // Symbol.iterator to the result — postMessage cannot clone
-            // functions → DataCloneError. Convert iterables to plain
-            // [key, value] arrays — destructuring like
-            // 'let [[, dataUri]] = await ACtl.captureTab(...)' works
-            // identically on arrays.
-            // AC-MV3 FIX (2026-08-02, round 13): module namespace objects
-            // (ACtl.import / getFile('module')) are NOT structured-cloneable
-            // at all → DataCloneError. Stash them on window and send a
-            // marker; the acUserApiRes handler above swaps it back.
+            // Convert generator-backed iterables (captureTab → J(map), etc.)
+            // to plain [key, value] arrays (JSON messaging has no functions).
             try {
-              if (res && typeof res === "object") {
-                if (Object.prototype.toString.call(res) === "[object Module]") {
-                  var mn = "__acmod_" + Math.random().toString(36).slice(2);
-                  window[mn] = res;
-                  res = { __acModule: mn };
-                } else if (typeof res[Symbol.iterator] === "function") {
-                  var arr = [];
-                  for (var it = res[Symbol.iterator](), s = it.next(); !s.done; s = it.next()) arr.push(s.value);
-                  res = arr;
-                }
+              if (res && typeof res === "object" && Object.prototype.toString.call(res) !== "[object Module]" &&
+                  typeof res[Symbol.iterator] === "function") {
+                var arr = [];
+                for (var it = res[Symbol.iterator](), s = it.next(); !s.done; s = it.next()) arr.push(s.value);
+                res = arr;
               }
             } catch(e) {}
-            window.postMessage({ type: "acUserApiRes", id: ${JSON.stringify(id)}, result: res }, "*");
+            var body;
+            try { body = __acEnc({ result: res }); }
+            catch(e) {
+              var msg = String(e && e.message || e);
+              try { body = __acEnc({ error: msg }); } catch(e2) { body = { error: msg }; }
+            }
+            try {
+              chrome.runtime.sendMessage({ __acUs: "execResult", id: ${JSON.stringify(id)}, body: body }, function() { try { void chrome.runtime.lastError; } catch(e) {} });
+            } catch(e) {}
           };
           var __postErr = function(err) {
-            window.postMessage({ type: "acUserApiRes", id: ${JSON.stringify(id)}, error: String(err && err.message || err) }, "*");
+            try {
+              chrome.runtime.sendMessage({ __acUs: "execResult", id: ${JSON.stringify(id)}, body: __acEnc({ error: String(err && err.message || err) }) }, function() { try { void chrome.runtime.lastError; } catch(e) {} });
+            } catch(e) {}
           };
           // AC-MV3 FIX (2026-08-02): user scripts reference the GLOBAL ACtl
           // (e.g. the built-in "Download all images" example uses
@@ -3098,23 +3789,57 @@
       // target:{tabId} alone injects into EVERY frame — each subframe creates
       // a user-script world context and delays the promise / floods the page
       // with duplicate script runs.
-      __acEnsureWorld();  // AC-MV3 round 12: relax world CSP (blob:/data: for import) before first execute
-      chrome.userScripts.execute({
+      // AC-MV3 (2026-12-28): exec result is sent by the injected wrapper via
+      // chrome.runtime.sendMessage({__acUs:"execResult", id, body}). Register
+      // the pending id BEFORE execute; onUserScriptMessage forwards it to
+      // file42 over chrome.tabs.sendMessage (never window.postMessage).
+      try {
+        const pend = { tabId, frameId, timer: null };
+        __acUsExecPending.set(id, pend);
+        pend.timer = setTimeout(() => { try { __acUsExecPending.delete(id); } catch (e) {} }, 120000);
+      } catch (e) {}
+      __acEnsureWorld().then(() => chrome.userScripts.execute({
         target: { tabId, frameIds: [frameId] },
         js: [{ code: jsCode }],
         world: "USER_SCRIPT",
         injectImmediately: true
-      }).then(() => {
+      })).then(() => {
         clearTimeout(timeoutId);
         if (key !== "::") __acExecDedupRelease(key);
+        // AC-MV3 (2026-12-28): a successful execute disproves the cached
+        // "toggle off" — clear the latch and every context's streak (a success
+        // proves the extension-wide toggle is ON, so all strikes are void).
+        __acExecUsFailed = false;
+        __acExecUsFailStreak = {};
         console.log(`[AC-MV3] execUserFunc → userScripts.execute (tab ${tabId}) +${Math.round(performance.now()-t0)}ms`);
         safeSendRes({ ok: true, st: __acStateDump() });
       })
         .catch(e => {
           clearTimeout(timeoutId);
           if (key !== "::") __acExecDedupRelease(key);
+          try { const p = __acUsExecPending.get(id); if (p) { clearTimeout(p.timer); __acUsExecPending.delete(id); } } catch (e2) {}
           const m = String(e && e.message || e);
-          if (/disabled|permission|granted|allow user scripts/i.test(m)) __acExecUsFailed = true;
+          // AC-MV3 (2026-12-28): latch ONLY on a message that really
+          // proves the "Allow user scripts" toggle is off, and only after it
+          // repeats — a single configureWorld/other rejection must not disable
+          // every execUserFunc for the SW lifetime.
+          // AC-MV3 (2026-12-29): the streak is keyed by the SENDER's
+          // context (tabId + frameId). Chrome can refuse userScripts.execute
+          // with "'userScripts.execute' is not available in this context."
+          // even with the toggle ON on pages where user scripts simply cannot
+          // run — one such page must not fast-fail every other tab for the
+          // whole TTL, so two strikes must come from the SAME context and a
+          // strike from another tab cannot complete someone else's streak.
+          if (__acUsToggleOffMsg(m)) {
+            const ck = tabId + ":" + frameId;
+            if (!(ck in __acExecUsFailStreak)) __acExecUsFailStreak[ck] = 0;
+            if (++__acExecUsFailStreak[ck] >= 2) {
+              __acExecUsFailed = true;
+              __acExecUsFailedAt = Date.now();
+              __acExecUsFailStreak = {}; // the latch consumed the evidence
+              console.warn("[AC-MV3] userScripts reported disabled twice — execUserFunc fails fast for " + __acExecUsFailTtlMs + "ms: " + m);
+            }
+          }
           // AC-MV3 UX (2026-08-09): map Chrome's raw protected-page
           // rejection to the friendly message (the URL check also covers
           // the Web Store, whose rejection text varies across versions).
@@ -3126,6 +3851,33 @@
             safeSendRes({ error: m });
           }
         });
+      return true;
+    }
+
+    // AC-MV3 (2026-12-28): ACtl.on/off event delivery. file42 (content
+    // script, sender.tab is its tab) forwards the event from SW's tab message
+    // to the SW; SW pushes it to the USER_SCRIPT world's private port. The
+    // page never sees the event and cannot inject one (no window messages).
+    if (msg.type === "acEvtToUserScript") {
+      const tabId = sender && sender.tab ? sender.tab.id : 0;
+      const frameId = sender && typeof sender.frameId === "number" ? sender.frameId : 0;
+      if (tabId && typeof msg.funcName === "string") {
+        // Events are dispatched to the tab's top frame (file48 n() sends
+        // frameId:0), so relay to EVERY USER_SCRIPT port of this tab. Each
+        // world checks its own window[funcName] and ignores unknown handlers.
+        for (const [k, set] of __acUserPorts) {
+          if (k.indexOf(tabId + ":") !== 0) continue;
+          for (const p of set) {
+            try {
+              // NOTE: msg.del === 1 (strict): Object.prototype.del is a bundle
+              // polyfill (file67) — a truthiness test is always true!
+              if (msg.del === 1) p.postMessage({ kind: "evt", funcName: msg.funcName, del: 1 });
+              else p.postMessage({ kind: "evt", funcName: msg.funcName, event: msg.event });
+            } catch (e) {}
+          }
+        }
+      }
+      if (sendRes) sendRes({ ok: true });
       return true;
     }
 
@@ -3303,28 +4055,64 @@
       case "sessRestore":   chrome.sessions.restore(msg.sessionId, () => sendRes({})); return true;
 
       // Scripting
-      case "execScript":
-        if (msg.files && msg.files.length) {
-          // NOTE: `matchAboutBlank` is NOT a valid target property in MV3
-          // scripting.executeScript (only tabId/frameIds/documentIds/allFrames).
-          chrome.scripting.executeScript({
-            target: { tabId: msg.tabId, allFrames: !!msg.allFrames },
-            files: msg.files,
-            injectImmediately: true
-          }).then(r => sendRes(r.map(x => x.result))).catch(e => sendRes({ error: e.message }));
-        } else if (msg.func) {
-          // Code strings cannot be evaluated in the SW (extension CSP forbids
-          // eval/new Function) — inject via the page's MAIN world instead.
-          __acInjectCode(msg.tabId, msg.func, { allFrames: !!msg.allFrames }, r => sendRes({ result: r }));
-        } else {
-          sendRes({ error: "nothing to inject" });
-        }
+      // AC-MV3 (2026-12-31): both cases below are the WORKER side of the
+      // chrome.tabs.executeScript / chrome.tabs.insertCSS shim (mv3_shim.js),
+      // i.e. page scripting on behalf of an extension page — so the
+      // "Disable page scripting (JS API)" option refuses them (ONE marker line
+      // each). EXEMPTION: a request whose TARGET TAB is an own-origin page
+      // still runs (the extension's own documents are not "web pages"). The
+      // URL is read by the worker itself (__acIsOwnExtensionTab →
+      // chrome.tabs.get + chrome.runtime.id), never from the message, so a web
+      // page cannot claim the exemption by putting a url in the payload.
+      // FAST PATH: the shipped default is the option OFF, where no decision has
+      // to be made at all — __acJsApiKnownOff() injects directly. The tab
+      // lookup (and its guard timer) is paid only when the option is ON or the
+      // advOpts read is still pending: these cases are a hot path (file15
+      // actions, file70 _wj, the file43.js hover probe).
+      case "execScript": {
+        const doInject = () => {
+          if (msg.files && msg.files.length) {
+            // NOTE: `matchAboutBlank` is NOT a valid target property in MV3
+            // scripting.executeScript (only tabId/frameIds/documentIds/allFrames).
+            chrome.scripting.executeScript({
+              target: { tabId: msg.tabId, allFrames: !!msg.allFrames },
+              files: msg.files,
+              injectImmediately: true
+            }).then(r => sendRes(r.map(x => x.result))).catch(e => sendRes({ error: e.message }));
+          } else if (msg.func) {
+            // Code strings cannot be evaluated in the SW (extension CSP forbids
+            // eval/new Function) — inject via the page's MAIN world instead.
+            __acInjectCode(msg.tabId, msg.func, { allFrames: !!msg.allFrames }, r => sendRes({ result: r }));
+          } else {
+            sendRes({ error: "nothing to inject" });
+          }
+        };
+        if (__acJsApiKnownOff()) { doInject(); return true; }   // default: no tabs.get
+        __acIsOwnExtensionTab(msg.tabId, (isOwn) => {
+          if (isOwn) { doInject(); return; }
+          if (__acJsApiGate('tabsExecuteScript',
+              () => __acOnRuntimeMessage(msg, sender, sendRes),
+              () => sendRes({ error: AC_NOJS_API_ERR }) )) return;
+          doInject();
+        });
         return true;
-      case "insertCSS":
-        chrome.scripting.insertCSS({
-          target: { tabId: msg.tabId }, files: msg.files
-        }).then(() => sendRes({})).catch(e => sendRes({ error: e.message }));
+      }
+      case "insertCSS": {
+        const doInsert = () => {
+          chrome.scripting.insertCSS({
+            target: { tabId: msg.tabId }, files: msg.files
+          }).then(() => sendRes({})).catch(e => sendRes({ error: e.message }));
+        };
+        if (__acJsApiKnownOff()) { doInsert(); return true; }   // default: no tabs.get
+        __acIsOwnExtensionTab(msg.tabId, (isOwn) => {
+          if (isOwn) { doInsert(); return; }
+          if (__acJsApiGate('tabsInsertCSS',
+              () => __acOnRuntimeMessage(msg, sender, sendRes),
+              () => sendRes({ error: AC_NOJS_API_ERR }) )) return;
+          doInsert();
+        });
         return true;
+      }
 
       // Permissions
       case "permsContains": chrome.permissions.contains(msg.perms, r => sendRes(r)); return true;
@@ -3344,7 +4132,10 @@
       case "incogAcc":    chrome.extension.isAllowedIncognitoAccess(r => sendRes(r)); return true;
     }
     return false;
-  });
+  };
+  // AC-MV3 (2026-12-31): the listener is registered as the named const above so
+  // __acJsApiGate can replay a DEFERRED injection call by re-entering it.
+  chrome.runtime.onMessage.addListener(__acOnRuntimeMessage);
 
   // ======== KEEPALIVE ========
 

@@ -14,6 +14,17 @@
 # be judged against the PREVIOUS hover position, so for zone conclusions use the
 # physical mouse (+ `node Test/ac_swlog_act.js`). -Alt is still useful for
 # testing modifier conditions and for reproducing a user report in bulk.
+#
+# ⚠ -Delta DECIDES WHICH TRIGGER CAN FIRE (measured 2026-12-31). The default
+# -120 is a wheel-DOWN notch, so a wheel-UP action can never fire with the tool
+# run as-is: the user's stored "Previous tab" action is registered at eventId
+# 1536 = wheel up (Test/LIVE-BASELINE.md §18.5), and with the default the run
+# printed "--- new lines (0) ---" and nothing changed — indistinguishable from
+# "the engine drops injected input". With -Delta 120 the same trigger fired and
+# the action executed (active tab index 2 → 0). So read the stored eventId FIRST
+# (the compiled keys show up in `node Test/cdp_lk_trace.js <port>`), then pick
+# the sign: 512 = wheel down, 1536 = wheel up. "Nothing happened" with the wrong
+# sign is a tool-usage error, not a measurement.
 param(
   [int]$Hwnd = 0,
   [string]$Point = "1200,700",

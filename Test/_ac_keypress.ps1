@@ -1,3 +1,13 @@
+# _ac_keypress.ps1 - injects a REAL Ctrl+Tab chord (keybd_event, not SendInput) into the Chrome SxS window - the tab-switch-menu gesture - or a single Esc.
+#
+# WHY: some menu/gesture tests need the chord without a hand: the tool brings the SxS window
+# foreground and sends Ctrl down / Tab down / optional hold / Tab up / Ctrl up, with -Esc sending only
+# Esc (menu close). The variant study (release order, extra Tab presses) lives in Test/_ac_keypress2.ps1;
+# this file is the plain chord. NOTE: the declared -TabRepeat switch is never referenced by the script.
+#
+# Usage:
+#   powershell -File Test\_ac_keypress.ps1 [-HoldMs N] [-Esc]   (HoldMs = how long Tab is held down; 0 = quick tap)
+# Exit: prints "OK ctrl+tab held=..." or "OK esc"; exits 1 when no Chrome SxS window with a main handle exists.
 param(
   [int]$HoldMs = 0,      # hold Ctrl+Tab for this long (0 = quick tap)
   [switch]$Esc,          # send only Esc (close menu)

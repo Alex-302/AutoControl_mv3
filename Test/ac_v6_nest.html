@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<!--
+  ac_v6_nest.html — TEST FIXTURE (not part of the build): the top frame of a
+  three-level same-origin frame chain used to MEASURE the shipped hover-probe
+  protocol (mv3-build/file43.js + the file70.js SW aggregation) on real bytes.
+
+  What the shipped protocol actually posts (re-read from file43.js 2026-12-31, this
+  fixture used to describe the deleted 2026-12-28 token design):
+    the top frame is started over chrome.runtime ({acProbeStart,token,viewportPoint}),
+    EVERY answer travels over chrome.runtime ({acProbeAns,probeId,acCap,elemsFromPoint,
+    relay,last,unable}), and the ONLY step the page can see in the whole probe is the
+    parent->child relay post:  {viewportPoint, smartMode, acCap}  posted by the parent
+    frame into the child that owns the hit IFRAME. So the innermost frame's MAIN world
+    is the one place a page can read a live capability — which is exactly why the
+    controls in ac_v6_nest_a.html are aimed from there.
+
+  Why three levels: the capability for a hop is minted by the SW at answer time and
+  posted by the PARENT into the child, so to pre-empt that hop a page has to speak as the
+  parent. With top -> A -> B the driver can compare, in the same probe, what the parent
+  (A, source === parent) buys against what the same payload buys from a self-post (B) or
+  from the grandparent (top) — the shipped `a.source != parent` rule is what separates them.
+
+  Layout is fixed so a human can hold the cursor on the target:
+    top:      label at 8,8 ; #f1 at 40,40 520x380
+    A:        label at 8,8 ; #f2 at 20,60 440x260   (ac_v6_nest_a.html)
+    B:        #deep-link at 60,40                    (ac_v6_nest_b.html)
+
+  Usage:
+    served by `node Test/ac_test_server.js Test 18788`, driven by
+    `node Test/cdp_v6_nested_test.js [cdpPort] [serverPort] …`
+  The passive observer is registered at PARSE time so it runs BEFORE file43's listener
+  (file43 is injected by _3e at probe time): that is the only way to see the wire exactly
+  as a page script can, and it is the counter every "the page bought nothing" verdict is
+  scored on.
+-->
+<html><head><meta charset="utf-8"><title>ac-v6-nest-top</title></head>
+<body style="margin:0;font:14px sans-serif;background:#f4f4f4">
+<div style="position:absolute;left:8px;top:8px">V6 nested probe chain — TOP (hold the cursor on the "deep link" inside the innermost box)</div>
+<iframe id="f1" src="ac_v6_nest_a.html" style="position:absolute;left:40px;top:40px;width:520px;height:380px;border:2px solid #06c;background:#fff"></iframe>
+<script>
+/* Passive capture observer + the grandparent-post target. `tag` is set by every payload
+   this fixture injects, so the driver can tell its own posts from the extension's relay
+   and quote a number instead of trusting an absence. */
+window.__AC_OBS = { in: [], sent: { gp: 0 }, fired: 0 };
+window.__AC_POISON = ['A', 'http://127.0.0.1:18788/__POISON_NEST__.png', 'http://127.0.0.1:18788/ac_v6_nest_b.html'];
+window.addEventListener('message', function (e) {
+  var d = e.data; if (!d || typeof d !== 'object') return;
+  window.__AC_OBS.in.push({
+    t: Date.now(), tag: d.tag || null, keys: Object.keys(d),
+    vp: Array.isArray(d.viewportPoint) ? d.viewportPoint : (d.viewportPoint === undefined ? null : String(d.viewportPoint)),
+    acCap: typeof d.acCap === 'string' ? d.acCap : null,
+    token: typeof d.token === 'string' ? d.token : null,
+    probeSeq: d.probeSeq === undefined ? null : String(d.probeSeq),
+    last: d.last === undefined ? null : d.last,
+    n: Array.isArray(d.elemsFromPoint) ? d.elemsFromPoint.length : null,
+    first: Array.isArray(d.elemsFromPoint) && d.elemsFromPoint[0] ? String(d.elemsFromPoint[0][1] || '').slice(0, 60) : null,
+    fromSelf: e.source === window, fromParent: e.source === window.parent, fromChild: !!(e.source && e.source !== window && e.source !== window.parent)
+  });
+}, true);
+
+/* Installed by the driver: posts a payload into B AS THE GRANDPARENT (executed in this
+   context, so e.source is top, not B's parent). With a real capability and a well-formed
+   point this is the shape the shipped frame must drop on `a.source != parent`. */
+window.__AC_ONCAP_TOP = function (cap, vp) {
+  try {
+    var b = window.frames[0] && window.frames[0].frames[0];
+    if (!b) return 'no-B';
+    b.postMessage({ viewportPoint: vp, acCap: cap, tag: 'gp' }, '*');
+    window.__AC_OBS.sent.gp++; window.__AC_OBS.fired++;
+    return 'posted';
+  } catch (err) { return 'err:' + err; }
+};
+</script>
+</body></html>
