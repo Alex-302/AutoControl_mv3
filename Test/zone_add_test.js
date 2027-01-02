@@ -6,7 +6,14 @@
 //   node Test/zone_add_test.js <port> add    <id> <region> <eventId> [action] [sctnId]
 //   node Test/zone_add_test.js <port> remove <id>
 //
-// eventId: 512 = wheel up, 1536 = wheel down, 1 = LMB, 2 = RMB, 3 = MMB
+// eventId: 512 = wheel DOWN, 1536 = wheel UP (up-event, 512|_mk), 1 = LMB, 2 = RMB, 3 = MMB.
+//          Corrected 2026-12-31: this comment used to say the opposite ("512 = wheel up"), and
+//          sw.js says "512=down/1536=up" (mv3-build/sw.js, the wheel-trigger guard) and
+//          Docs/NATIVE_PROTOCOL.md lists 512 = Vert. wheel / 1536 = wheel up-event. The default
+//          EVENT below is 1536 (UP), so registering a wheel-DOWN test trigger without passing the
+//          id explicitly silently never fires — the scripted wheel rolls and no type 750 arrives,
+//          which reads like "the engine dropped synthetic input" and is not what happened.
+//
 // action : reload | switchLeft | switchRight | pin  (default reload)
 // sctnId : OPTIONAL. Do NOT pass a section id that does not exist in the
 //          settings — the UI groups actions by section tabs, so a trigger in

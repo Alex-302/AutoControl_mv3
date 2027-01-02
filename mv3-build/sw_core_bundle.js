@@ -192,6 +192,55 @@ if (!chrome.browserAction && chrome.action) chrome.browserAction = chrome.action
 let __acUsFailed = false;  // cached userScripts rejection (resets on SW restart)
 
 /**
+ * AC-MV3 FIX (2026-12-31): the "Disable page scripting (JS API)" (advOpts.noJsApi)
+ * gate for the injection helpers of this file. __acInjectCode, __acExecScriptFile
+ * and the chrome.tabs.insertCSS shim below call chrome.scripting directly, so the
+ * sw.js gate in front of the runtime-message cases never saw them: measured
+ * 2026-12-31 (Test/ac_asifunfixed_test.js arm W), with the option ON a web page
+ * still received file43.js through file70 _wj → chrome.tabs.executeScript →
+ * __acExecScriptFile, and no refusal marker was printed. These helpers now decide
+ * through the SAME gate. sw.js publishes the three read-only accessors used here
+ * (self.__acJsApiKnownOff / self.__acIsOwnExtensionTab / self.__acJsApiGate) on
+ * the shared worker global BEFORE importScripts loads this bundle — the channel
+ * the site-bridge injector _Zr already uses for self.__acNoJsApi. The rules are
+ * the ones every other page-injection path follows:
+ *   • known-OFF fast path: one boolean call, no async work (the shipped default);
+ *   • while the first advOpts read has not resolved the call is NOT run blind:
+ *     __acJsApiGate queues it (bounded, then decided) and the retry re-enters
+ *     THIS guard, so the flag is re-checked at run time — the same bounded wait
+ *     the _Zr site-bridge injector performs while the flag is unpublished;
+ *   • the own-origin exemption comes from the worker's own chrome.tabs.get via
+ *     __acIsOwnExtensionTab, never from a caller-supplied field;
+ *   • every refusal logs exactly ONE line, through the gate:
+ *     "[AC-MV3] JS API disabled by option — refused <path>" (console.warn —
+ *     silent unless advOpts.logSw is on, the convention of every [AC-MV3] line).
+ * When the accessors are absent (a standalone harness without the sw.js boot
+ * block) the guard is transparent and the injection proceeds.
+ * @param {number} tabId — target tab; the worker reads the URL itself
+ * @param {string} path — entry-point name, appended to the refusal marker
+ * @param {function} proceed — performs the injection
+ * @param {function} decline — answers the caller on refusal (called exactly once)
+ * @returns {boolean} true = handled (deferred or refused); caller must not proceed
+ */
+function __acJsApiGuardInject(tabId, path, proceed, decline) {
+  const g = (typeof self === "object" && self) || {};
+  if (typeof g.__acJsApiKnownOff !== "function" ||
+      typeof g.__acIsOwnExtensionTab !== "function" ||
+      typeof g.__acJsApiGate !== "function") return false; // gate not published (harness) — inject as before
+  if (g.__acJsApiKnownOff()) return false;                 // option already read and OFF — nothing to decide
+  g.__acIsOwnExtensionTab(tabId, (isOwn) => {
+    if (isOwn) { try { proceed(); } catch (e) {} return; } // an own document is not a "web page"
+    // Retry (never a blind inject): when the flag was unknown the gate queued
+    // this call; the replay re-enters the guard and the flag is re-read there.
+    const retry = () => { if (!__acJsApiGuardInject(tabId, path, proceed, decline)) { try { proceed(); } catch (e) {} } };
+    const refuse = () => { try { decline(); } catch (e) {} };
+    if (g.__acJsApiGate(path, retry, refuse)) return;
+    try { proceed(); } catch (e) {}
+  });
+  return true;
+}
+
+/**
  * Inject code into a tab: preferred path is chrome.userScripts.execute
  * (CSP-safe); falls back to a MAIN-world eval wrapper when the userScripts
  * toggle is off.
@@ -201,58 +250,71 @@ let __acUsFailed = false;  // cached userScripts rejection (resets on SW restart
  * @param {function} cb — callback with the results array (or null)
  */
 function __acInjectCode(tabId, code, details, cb) {
-  // AC-MV3 FIX (2026-08-12, FEATURES-MV3.md §7-5 follow-up): details may
-  // carry `frameIds` (runInPageCtx inside a runInFrames subframe — the SW
-  // passes sender.frameId). frameIds and allFrames are MUTUALLY EXCLUSIVE
-  // in the target — pick frameIds when given, else the allFrames flag.
-  const buildTarget = () => (details.frameIds
-    ? { tabId, frameIds: details.frameIds }
-    : { tabId, allFrames: !!details.allFrames });
-  const runEval = () => {
-    try {
-      // NOTE: `matchAboutBlank` is NOT a valid target property in MV3
-      // scripting.executeScript (only tabId/frameIds/documentIds/allFrames).
-      chrome.scripting.executeScript({
-        target: buildTarget(),
-        world: "MAIN",
-        injectImmediately: true,
-        func: (src) => {
-          try { return (0, eval)(src); }  // eslint-disable-line no-eval
-          catch (e) { return { __acError: String(e && e.message || e) }; }
-        },
-        args: [code]
-      }).then(r => cb && cb(r.map(x => x.result)))
-        .catch(e => { console.warn("[AC-MV3] injectCode failed:", e.message); cb && cb(null); });
-    } catch (e) { cb && cb(null); }
-  };
-
-  if (!__acUsFailed) {
-    try {
-      if (chrome.userScripts && chrome.userScripts.execute) {
-        chrome.userScripts.execute({
+  const __acRunInject = () => {
+    // AC-MV3 FIX (2026-08-12, FEATURES-MV3.md §7-5 follow-up): details may
+    // carry `frameIds` (runInPageCtx inside a runInFrames subframe — the SW
+    // passes sender.frameId). frameIds and allFrames are MUTUALLY EXCLUSIVE
+    // in the target — pick frameIds when given, else the allFrames flag.
+    const buildTarget = () => (details.frameIds
+      ? { tabId, frameIds: details.frameIds }
+      : { tabId, allFrames: !!details.allFrames });
+    const runEval = () => {
+      try {
+        // NOTE: `matchAboutBlank` is NOT a valid target property in MV3
+        // scripting.executeScript (only tabId/frameIds/documentIds/allFrames).
+        chrome.scripting.executeScript({
           target: buildTarget(),
-          js: [{ code }],
           world: "MAIN",
-          injectImmediately: true
-        }).then(r => { __acUsFailed = false; cb && cb(r.map(x => x.result)); })
-          .catch(e => {
-            const m = String(e && e.message || e);
-            if (/disabled|permission|granted|allow user scripts/i.test(m)) {
-              // Toggle is off / permission missing → cache & fall back to eval.
-              __acUsFailed = true;
-              console.warn("[AC-MV3] userScripts.execute unavailable (" + m + ") → fallback to MAIN-world eval");
-              runEval();
-            } else {
-              // Script ran but threw — do NOT re-run it via eval.
-              console.warn("[AC-MV3] userScripts.execute error:", m);
-              cb && cb(null);
-            }
-          });
-        return;
-      }
-    } catch (e) { __acUsFailed = true; }
-  }
-  runEval();
+          injectImmediately: true,
+          func: (src) => {
+            try { return (0, eval)(src); }  // eslint-disable-line no-eval
+            catch (e) { return { __acError: String(e && e.message || e) }; }
+          },
+          args: [code]
+        }).then(r => cb && cb(r.map(x => x.result)))
+          .catch(e => { console.warn("[AC-MV3] injectCode failed:", e.message); cb && cb(null); });
+      } catch (e) { cb && cb(null); }
+    };
+
+    if (!__acUsFailed) {
+      try {
+        if (chrome.userScripts && chrome.userScripts.execute) {
+          chrome.userScripts.execute({
+            target: buildTarget(),
+            js: [{ code }],
+            world: "MAIN",
+            injectImmediately: true
+          }).then(r => { __acUsFailed = false; cb && cb(r.map(x => x.result)); })
+            .catch(e => {
+              const m = String(e && e.message || e);
+              if (/disabled|permission|granted|allow user scripts/i.test(m)) {
+                // Toggle is off / permission missing → cache & fall back to eval.
+                __acUsFailed = true;
+                console.warn("[AC-MV3] userScripts.execute unavailable (" + m + ") → fallback to MAIN-world eval");
+                runEval();
+              } else {
+                // Script ran but threw — do NOT re-run it via eval.
+                console.warn("[AC-MV3] userScripts.execute error:", m);
+                cb && cb(null);
+              }
+            });
+          return;
+        }
+      } catch (e) { __acUsFailed = true; }
+    }
+    runEval();
+  };
+  // AC-MV3 FIX (2026-12-31): "Disable page scripting (JS API)" — this helper runs
+  // code in a PAGE, so the option must be asked BEFORE chrome.scripting is
+  // touched (see __acJsApiGuardInject above): known-OFF fast path, queued while
+  // the advOpts read is in flight, one marker line + cb(null) on refusal, and the
+  // worker's own tabs.get for the own-origin exemption. A refused call answers
+  // exactly like every other failed injection here (cb(null)).
+  const gIC = (typeof self === "object" && self) || {};
+  if (typeof __acJsApiGuardInject === "function" &&
+      typeof gIC.__acJsApiKnownOff === "function" && !gIC.__acJsApiKnownOff() &&
+      __acJsApiGuardInject(tabId, "injectCode", __acRunInject, () => { cb && cb(null); })) return;
+  __acRunInject();
 }
 
 // ======== PROTECTED PAGES UX (2026-08-09) ========
@@ -318,22 +380,39 @@ function __acNotifyProtected() {
  * @param {function} cb — callback with the results array (or null)
  */
 function __acExecScriptFile(tabId, details, cb) {
-  chrome.scripting.executeScript({
-    target: { tabId, allFrames: !!details.allFrames },
-    files: [details.file],
-    injectImmediately: details.runAt === "document_start"
-  }).then(r => cb && cb(r.map(x => x.result)))
-    .catch(e => {
-      // AC-MV3 UX (2026-08-09): protected pages reject ALL injection —
-      // map the raw rejection to the friendly hint (the caller still gets
-      // null; nothing else can be done — Chrome has no bypass API).
-      const __acM = String(e && e.message || e);
-      if (/cannot access (a )?(chrome|chrome-extension|devtools)|Cannot access a chrome/i.test(__acM)) {
-        console.warn("[AC-MV3] executeScript blocked — protected page? " + __acM);
-        __acNotifyProtected();
-      }
-      cb && cb(null);
-    });
+  const __acRunFile = () => {
+    chrome.scripting.executeScript({
+      target: { tabId, allFrames: !!details.allFrames },
+      files: [details.file],
+      injectImmediately: details.runAt === "document_start"
+    }).then(r => cb && cb(r.map(x => x.result)))
+      .catch(e => {
+        // AC-MV3 UX (2026-08-09): protected pages reject ALL injection —
+        // map the raw rejection to the friendly hint (the caller still gets
+        // null; nothing else can be done — Chrome has no bypass API).
+        const __acM = String(e && e.message || e);
+        if (/cannot access (a )?(chrome|chrome-extension|devtools)|Cannot access a chrome/i.test(__acM)) {
+          console.warn("[AC-MV3] executeScript blocked — protected page? " + __acM);
+          __acNotifyProtected();
+        }
+        cb && cb(null);
+      });
+  };
+  // AC-MV3 FIX (2026-12-31): "Disable page scripting (JS API)" — THIS is the path
+  // the option could not see (measured 2026-12-31, Test/ac_asifunfixed_test.js
+  // arm W): the hover probe reaches the page through it (file70 _wj → chrome.tabs.
+  // executeScript → here), and it called chrome.scripting.executeScript without
+  // ever asking the gate. Now it decides through the same __acJsApiGate as every
+  // other page-injection path: known-OFF fast path (one boolean call), queue while
+  // the advOpts read is in flight, one "[AC-MV3] JS API disabled by option —
+  // refused execScriptFile" line and cb(null) on refusal. The own-origin
+  // exemption stays intact: the worker reads the tab URL itself through
+  // chrome.tabs.get (see __acJsApiGuardInject), so a web page cannot claim it.
+  const gEF = (typeof self === "object" && self) || {};
+  if (typeof __acJsApiGuardInject === "function" &&
+      typeof gEF.__acJsApiKnownOff === "function" && !gEF.__acJsApiKnownOff() &&
+      __acJsApiGuardInject(tabId, "execScriptFile", __acRunFile, () => { if (cb) cb(null); })) return;
+  __acRunFile();
 }
 
 if (!chrome.tabs.executeScript) {
@@ -367,8 +446,23 @@ if (!chrome.tabs.executeScript) {
 }
 if (!chrome.tabs.insertCSS) {
   chrome.tabs.insertCSS = (tabId, details, cb) => {
-    chrome.scripting.insertCSS({ target: { tabId }, files: details && details.file ? [details.file] : [] })
-      .then(() => cb && cb()).catch(() => cb && cb());
+    const __acRunCss = () => {
+      chrome.scripting.insertCSS({ target: { tabId }, files: details && details.file ? [details.file] : [] })
+        .then(() => cb && cb()).catch(() => cb && cb());
+    };
+    // AC-MV3 FIX (2026-12-31): same gate as above, path name "insertCSSFile" —
+    // the worker side of chrome.tabs.insertCSS is subject to the option on
+    // purpose (the sw.js case "insertCSS" refuses it too, and the shipped option
+    // text covers what the extension puts into a page). Today the only caller
+    // (the file77 "include" action) passes {code}, which this shim turns into an
+    // empty files list, so no CSS reaches a page through it; the gate still makes
+    // the path honest: with the option ON a {file} call is refused with ONE
+    // marker line, the callback is answered, and the fast path costs nothing.
+    const gCSS = (typeof self === "object" && self) || {};
+    if (typeof __acJsApiGuardInject === "function" &&
+        typeof gCSS.__acJsApiKnownOff === "function" && !gCSS.__acJsApiKnownOff() &&
+        __acJsApiGuardInject(tabId, "insertCSSFile", __acRunCss, () => { if (cb) cb(); })) return;
+    __acRunCss();
   };
 }
 
@@ -626,7 +720,7 @@ var _iw=(a,b=".",c=!1,d=!1)=>e=>{const g="UTF-16"==c;_Lk(_7e,{file:_Zh[0],args:(
 {let a=0;var _If=_we(function*(b,c,d,e=2E5){const g=a++%50+1;b=yield _Vy(_0f,{path:b,id:g,charEnc:"text"==c||"charEnc"==c,minModTime:d,chunk:Math.min(e,786E3)});if(!b)return!1;b.content=_Yi(b.content)||"";"text"==c&&b.charEnc&&(b.content=_Id(b.content,b.charEnc));return b})}{let a={},b=0;var _Ai=()=>{let c=b++%100+1;delete a[c];return c},_qt=(c,d)=>{c||(c=_Ai());_lf(a,c).add(d);return c},_Cg=c=>a[c]||{}}
 {let a=[],b=_Es(100,function(){for(let [c,d]of a){let e=_qt(null,{tabs:d});_Lk(_Qw,{evtId:c|_cf,trigInstId:e})}a=[]});var _Wo=function(c,d=null){if(!(c<_Ay)||d){if(_uk[c]){let e=a[a.length-1];e&&e[0]==c?d&&e[1].push(d):a.push([c,d?[d]:[]]);b()}c!=_Vs&&_8o(c,d)}}}let _vo={};function _8o(a,b){"function"==typeof _kr&&_kr(a,b);if(a=_vo[a]){b=b in _cd?_cd[b].tabs.map(c=>c.id):[b];for(let [,c]of a)for(let d of b)(c[d||0]||_ay)()}}
 let _Eh=function(a){let b=[];a=_Cg(a).tabs;if(!_ul(a))if(a[0]in _Yp)b=a;else if(a[0]in _cd)for(let c of a)b.push(..._cd[c].tabs.map(d=>d.id));return b};
-var _Fo=_cg(function*(a,b,c){let d=yield k=>_Yk.windows.getLastFocused(k),e=_il(_df((_9j._Zw[_9j._wt(d)]||{workArea:{left:0,top:0,width:400,height:200}}).workArea)),/* AC-MV3 FIX (2026-08-10): monitor-map fallback — _Zw is empty until _Sf populates it (SW startup, sw.js sendMonitorInfo); without it popups crashed with "Cannot read properties of undefined (reading 'workArea')" */g=a.width||400,h=a.height||200,f=yield k=>_Yk.windows.create({width:g,height:h,left:e.x-g/2|0,top:e.y-h/2|0,url:"file71.html",focused:!0,type:"popup",state:"normal"},k);_gh("topmostWins","action").value([f.tabs[0].id],_ay,{mode:_qa});_Yk.tabs.onUpdated.addListener(function r(m,p){if(m==f.tabs[0].id&&"complete"==p.status){_Yk.tabs.onUpdated.removeListener(r);let l=_Yk.extension.getViews({windowId:f.id})[0];
+var _Fo=_cg(function*(a,b,c){let d=yield k=>_Yk.windows.getLastFocused(k),e=_il(_df((_9j._Zw[_9j._wt(d)]||{workArea:{left:0,top:0,width:400,height:200}}).workArea)),/* AC-MV3 FIX (2026-08-10): monitor-map fallback - _Zw is empty until _Sf populates it (SW startup, sw.js sendMonitorInfo); without it popups crashed with "Cannot read properties of undefined (reading 'workArea')" */g=a.width||400,h=a.height||200,f=yield k=>_Yk.windows.create({width:g,height:h,left:e.x-g/2|0,top:e.y-h/2|0,url:"file71.html",focused:!0,type:"popup",state:"normal"},k);_gh("topmostWins","action").value([f.tabs[0].id],_ay,{mode:_qa});_Yk.tabs.onUpdated.addListener(function r(m,p){if(m==f.tabs[0].id&&"complete"==p.status){_Yk.tabs.onUpdated.removeListener(r);let l=_Yk.extension.getViews({windowId:f.id})[0];
 l.document.title=_Er.AutoCtrl.name;l.document.body.insertAdjacentHTML("beforeend",`\n <content>\n <img src="${"AutoCtrl"}/logo48.png">\n <msg value={}>${b}</msg>\n </content>\n <actions>\n <button yes>${a.yes||"OK"}</button>\n ${!1===a.no?"":`<button no>${a.no||"Cancel"}</button>`}\n </actions>\n `);function q(){var n=_ji(l.document.body,"offsetHeight");n&&(n=Math.max(0,l.outerHeight-l.innerHeight)+n,_Yk.windows.update(f.id,{height:n,top:l.screenY-(n-l.outerHeight)/2|0}))}for(let n of l.document.images)n.onload=
 q;setTimeout(q,150);q();l.onclick=function(n){n.target.closest("button")&&(this.dialogResult=n.target.hasAttribute("yes"),_Yk.windows.remove(f.id))};l.onunload=function(){c&&this.$&&_Xp(this)._fw&&c(_Xp(this)._fw(this.$("msg[value]")[0]).add({answer:!!this.dialogResult}))};a.onloaded&&_Xp(l)._Hu.wait()(()=>a.onloaded(l))}})});
 function _Uk(a){_Fo({width:615,yes:"Stop waiting",no:"Keep waiting"},`\n <b>${_Bj.alias}</b> is waiting for a <act style="display: inline-block; font-size: 84%; padding:4px 6px">Run script</act> action to finish. <br>\n None of your triggers will respond while this script is still running. <hr b=2>\n This issue occurs because the script is running <b>synchronously</b> and it's taking too long to finish. <br>\n You can prevent this by running the script <b>asynchronously</b> instead, as shown below: <hr b>\n <img src="/res/runAsync.png" width=340 style="display: block; margin: 0 auto"> <hr b=6>\n \n Do you wish AutoControl to stop waiting for the script to finish? <hr b>\n <b>Stop waiting:</b> Your triggers will start responding immediately. <hr b>\n <b>Keep waiting:</b> Your triggers will not respond until the script finishes.\n `,b=>
@@ -637,7 +731,93 @@ function _Kg(a,b=_ay){_Fo({onloaded:c=>{c.$("key").each(function(){this.innerTex
 b(c.comment))}
 function _Ht(a){if(a&&a.tabs&&a.tabs[0].title){var b=a.tabs.reduce((c,d,e)=>d.active?e:c,0);b=Math.min(a.tabs.length-1,Math.max(0,b-2)+5);b=`\n <c missingWin>\n ${a.tabs.slice(Math.max(0,b-5),b+1).map(c=>`<tab ${c.active?"active":""}><img src="${_ig(_zh(c))}"><tit>${_9d(c.title.substr(0,40))}</tit></tab>`).join("")}\n </c>\n `}_Fo({width:590,no:!1},`\n <repairTit>REPAIR COMPLETE</repairTit>\n <b>Found issue:</b> <br>\n The ${b?"following":"currently focused"} window was misidentified as belonging to a different browser profile. <br>\n ${b||""}\n <hr b=3>\n If this problem keeps happening, do not ignore it. Try to find out what situation triggers it. <hr b=2>\n <b>For example:</b> <hr b>\n <li> Does it happen whenever the active tab in the window has a specific URL or domain?</li> \n <li> Does it happen immediately after a new browser window is created?</li> \n <li> Does it happen when you move a tab from one window to another?</li> \n <li> Does it affect the amount of browser windows currently open?</li> \n Etc... <hr b=3>\n `)}
 function _wj(a,b){return(c=_ay,d)=>{"function"==typeof b.code&&(b.code=`(${b.code})()`);b.runAt||(b.runAt="document_start");let e=g=>c(b.allFrames?g:g[0]);0<a?_Yk.tabs.executeScript(a,b,g=>{_Aw()?d&&d(_Aw()):e(g||[])}):e([])}}function _aj(a,b=!1){return c=>_Lk(_bw,{usePrvMsPos:b}.add(a),d=>c(_Or[d]))}
-let _3e=_we(function*(a,b=!1){let {mouse:c,win:d}=yield _Vy(_Ua,(b?_hs:_Ae)|_Qi);if((b=_cd[yield _aj(null,b)])&&"devtools"!=b.type)try{const g=b.activeTab.id;yield _wj(g,{allFrames:!0,matchAboutBlank:!0,file:"file43.js"});let h=[c.x-d.x,c.y-d.y];var e=yield f=>_Yk.tabs.sendMessage(g,{viewportPoint:h,smartMode:a},{frameId:0},f);_Aw("BP_to_topFrame")}catch(g){}return _Jw(e)?e:[]});
+/* AC-MV3 (hover probe, closure round 2/3, 2026-12-31):
+THE ANSWER IS EXTENSION-ONLY AND THE DEPTH IS EXTENSION-OWNED; THE REQUEST IS SEEN BY THE PAGE BY
+DESIGN. Every answer arrives over chrome.runtime (file43 __acSend -> the listener below); a plain web
+page has no chrome.runtime, so it can neither read an answer nor invent one. A MessageChannel
+port was rejected deliberately: a transferred port2 is delivered into the page MAIN world as
+event.data.port and the page can post into it - a port is a channel handle, not a closure.
+DEPTH AND CHAIN-END ARE EXTENSION-OWNED. The only channel into a child frame is the parent's
+contentWindow.postMessage, and it now carries a ONE-TIME HOP CAPABILITY (acCap) that this SW
+minted: the capability string embeds the depth (minted as `probeId.seq.rand`), the SW alone
+maps it to that depth, and the first answer that presents it wins that slot. m.probeSeq is
+GONE: a page post carrying no capability cannot produce an answer at all, so a same-origin
+parent flooding its child with {viewportPoint,...} is inert. `last` is never READ from the post
+(there is no path from a post's `last` field into the merge) - the consuming frame computes it
+from its own document. That is weaker than "the page cannot affect last": last is whether the hit
+AT THE POSTED POINT is an IFRAME, so a page that supplies the point does influence whether the
+chain continues; what it cannot do is write the flag. And a child capability is minted ONLY as the
+reply to a parent answer that proved it hit an IFRAME with REAL numeric coordinates (S-3), so a
+page cannot ask for a depth it has not legitimately reached.
+S-2 - A FAILED ATTEMPT DOES NOT CONSUME A HOP: an "unable" answer leaves p.used untouched, so the
+capability is still redeemable by a real answer; the attempt only spends a counter against
+__acProbeMaxUnable (2) per capability, in a table bounded by __acProbeMaxHops+1 keys with no
+allocation on the drop path. "A frame that could not answer must not hang the chain" is now carried
+by the settle/absolute timers, not by burning the capability.
+S-1 (KNOWN RESIDUAL, reviewed 2026-12-31, NOT fixed here on purpose): p.caps binds a capability to a
+DEPTH and to NO FRAME. A page that owns a frame and its child can therefore have the CHILD redeem a
+capability that was aimed at the parent, and because the merge is descending, that page-influenced
+list lands at index 0 - the entry _Ut/_ji(e,0,1) matches. There is no SW-side closure for this: the
+SW has no frame tree (no webNavigation permission), so it cannot know which frame the parent's
+IFRAME host points at, and recording a frameId at mint time is a no-op - nothing is known about the
+child at mint, and a capability is redeemable exactly once anyway. The real fix is to make the SW
+deliver the request (targeted tabs.sendMessage({frameId}) with a per-frame mint, resolved through
+chrome.runtime.getContexts / webNavigation), which also removes the pre-emption race; it costs an
+extra round trip per probe and a rule for frames that share a URL (about:blank/srcdoc are not
+distinguishable by URL), so it stays a decision, not a default.
+WHAT A PAGE STILL INFLUENCES, precisely (it owns the DOM of its own subtree - the point is
+therefore a request, not data): a parent page that observes the capability aimed at its own
+child can re-post it first with its own point; the SW keeps the first answer per capability,
+so WHICH list wins at a given depth is raceable by design; through that same point the page also
+sways whether the hop reports an IFRAME (chain continues) or not (chain ends there), and it owns
+what elementsFromPoint returns. What a page can no longer do is name a depth, WRITE the chain-end
+flag, spend a hop with a malformed post (file43 also rejects a non-numeric point before any walk,
+and caps accepted posts per frame per probe at 4), or invent entry strings.
+MEASURED, not assumed (offline, shipped bytes in a vm sandbox, real timers; the model and the
+scripts are named in the change note). On the PRE-FIX bytes the same model shows the page owns
+the answer: a MAIN-world post {viewportPoint,probeSeq} into its own child takes index 0 of the
+resolved list in 9/9 rounds at EVERY lead <= 0 ms and in 0/9 at lead >= +0.5 ms (delivery is
+FIFO, so the margin is ZERO and the slot key, not the protocol, decided), and a post that lands
+inside the extension's own hop closes the aggregation early with last:1 in 27/27 rounds, dropping
+the deeper frames. On these bytes the same floods are inert: 0/9 invented entries, 0/9 wrong index
+0 and 0/9 truncations across 11 leads x 9 rounds, and the case that truncated 27/27 before now
+resolves the full chain 27/27. chrome.runtime.sendMessage has NO frameId option (options =
+includeTlsChannelId only) and cannot reach content scripts at all (that is tabs.sendMessage), and
+the manifest has no webNavigation permission, so the SW cannot enumerate frames or learn
+parentFrameId - which is why the request cannot simply be "address every frame from the SW" and
+the relay stays.
+AGGREGATION (this file, the SW): one probe per tab in a per-tab map, so a second tab (or a
+second trigger-driven probe) never force-resolves another tab's pending probe. Answers are
+accepted only from our extension id and our own tab; a claim to be the TOP of the chain must
+also come from frame 0 (sender.frameId) and may fill depth 0 only once, every other answer must
+come from a non-zero frame and must present a capability this SW minted for it.
+Output order is deepest-first - the MV2 order, which is load-bearing because _Ut in file95
+matches _ji(e,0,1)/_ji(e,0,2), so the FIRST entry decides the matched element. The chain closes
+early when a last:1 answer was accepted and depths 0..maxSeq are all filled; otherwise every
+answer re-arms a __acProbeSettleMs window and __acProbeMaxMs is the absolute cap, so no frame -
+live, dead, or mid-navigation - can hang the probe. Payloads are validated BEFORE merging: at
+most __acProbeMaxEntries entries, each at most 3 strings of at most __acProbeMaxStr characters;
+anything else is dropped whole ({ok:0,drop:"payload"}) and that frame contributes nothing.
+Depth 0..__acProbeMaxHops inclusive
+(that is __acProbeMaxHops + 1 slots, 17 by default) is the documented range; the code is the
+authority and the docs say that. */
+const __acProbeSettleMs=250,__acProbeMaxMs=1500,__acProbeMaxHops=16,__acProbeMaxEntries=32,__acProbeMaxStr=2048,__acProbeMaxUnable=2;
+const __acProbes={};/* tabId -> the probe of that tab. Per tab, not global: two tabs (or a trigger-driven probe during another probe's settle window) must not resolve each other. */
+let __acProbeListenerOk=null;/* observable: null = never registered, true = registered, false = registration threw (every probe would silently resolve []). Readable by the harness; the failure is reported with console.error, the one sink sw.js does not stub. */
+function __acProbeRand(){return (Math.random()+"").slice(2)+(Date.now()+"").toString(36)}
+function __acProbeList(a){const b=[];a.parts.slice().sort((c,d)=>d.seq-c.seq).forEach(c=>b.push(...c.arr));return b}
+function __acProbeContiguous(a){for(let c=0;c<=a.maxSeq;++c)if(!a.bySeq[c])return!1;return!0}
+function __acProbeStop(a){if(!a||a.done)return;a.done=!0;clearTimeout(a.t1);clearTimeout(a.t2);__acProbes[a.tabId]===a&&delete __acProbes[a.tabId];try{a.fin(__acProbeList(a))}catch(b){}}
+function __acProbeBegin(a,b,c){const old=__acProbes[a];if(old)__acProbeStop(old);const p={tabId:a,id:b,parts:[],bySeq:{},caps:{},used:{},un:{},maxSeq:-1,done:!1,fin:c,t1:0,t2:0};/* un = "could not answer" attempts per capability (S-2 budget). It can never grow past the number of minted capabilities (__acProbeMaxHops+1), and it is allocated once per probe, never per post. */p.t1=setTimeout(()=>__acProbeStop(p),__acProbeMaxMs);__acProbes[a]=p;return p}
+function __acProbeArm(a){clearTimeout(a.t2);a.t2=setTimeout(()=>__acProbeStop(a),__acProbeSettleMs)}
+function __acProbeValidList(a){return!!Array.isArray(a)&&a.length<=__acProbeMaxEntries&&a.every(c=>Array.isArray(c)&&c.length&&c.length<=3&&c.every(d=>"string"==typeof d&&d.length<=__acProbeMaxStr))}
+function __acProbeAnswer(m,s,r){/* one answer, one decision. EVERY probe-answer message is answered synchronously (drops included): a frame that gets no sendResponse logs "Unchecked runtime.lastError: the message port closed" for every probe. Messages of other shapes return undefined so the other listeners of this extension keep the channel. */const ans=x=>{try{r&&r(x)}catch(e){}};if(!m||1!==m.acProbeAns)return;const p=s&&s.tab?__acProbes[s.tab.id]:null;if(!s||s.id!==_Tj||!p)return void ans({ok:0,drop:"sender"});const top=1===m.top,fr=s.frameId,cap="string"==typeof m.acCap?m.acCap:"";if(top){/* only frame 0 may claim the top of the chain, and only once; the token proves the answer belongs to THIS probe */if(0!==fr)return void ans({ok:0,drop:"frame"});if(m.probeId!==p.id)return void ans({ok:0,drop:"probe-id"});if(p.bySeq[0])return void ans({ok:0,drop:"seq"})}else{if(0===fr)return void ans({ok:0,drop:"frame"});if(!Object.prototype.hasOwnProperty.call(p.caps,cap))return void ans({ok:0,drop:"cap"});if(p.used[cap])return void ans({ok:0,drop:"cap-used"});if(m.probeId&&m.probeId!==p.id)return void ans({ok:0,drop:"probe-id"});/* NIT documented: probeId is OPTIONAL on a capability answer on purpose. The capability IS the proof (this SW minted the string, it is single-use, and it is not readable from a page unless the page owns the frame it was aimed at); the token only identifies WHICH probe it belongs to, and a frame that lost the token (fresh document, mid-navigation) must not be locked out of answering. Where it IS present it is checked, so a stale capability from a released probe cannot be replayed into a live one. */}const seq=top?0:p.caps[cap];if(1===m.unable){/* S-2: A FAILED ATTEMPT MUST NOT CONSUME THE HOP. The frame that can observe the capability aimed at it (its own page) could otherwise blank that hop for free: "could not answer" takes no data, mints nothing and ends the chain exactly where the page wanted. So here the capability stays UNREDEEMED - p.used is untouched - and the same capability may still produce a real answer afterwards. What an attempt does cost is a counter (a number, no allocation) against __acProbeMaxUnable per capability; the table can never exceed the minted hops (__acProbeMaxHops+1 keys) because capabilities are only minted by accepted answers. A frame that genuinely cannot answer leaves its slot EMPTY and the probe still finishes on __acProbeSettleMs / __acProbeMaxMs: "a dead frame must not hang the chain" is guaranteed by the timers, NOT by spending a capability. The TOP frame has no capability, so its "could not answer" fills depth 0 once - the chain must never wait on a document that cannot answer. */if(top){p.bySeq[0]=1;p.parts.push({seq:0,arr:[]});ans({ok:1,unable:1});__acProbeArm(p);return}const n=p.un[cap]=(p.un[cap]||0)+1;if(n>__acProbeMaxUnable)return void ans({ok:0,drop:"unable"});ans({ok:1,unable:1});__acProbeArm(p);return}if(!__acProbeValidList(m.elemsFromPoint))return void ans({ok:0,drop:"payload"});const last=1===m.last;p.used[cap]=1;p.bySeq[seq]=1;p.parts.push({seq,arr:m.elemsFromPoint});seq>p.maxSeq&&(p.maxSeq=seq);let reply={ok:1};if(Array.isArray(m.relay)&&2===m.relay.length&&"number"==typeof m.relay[0]&&Number.isFinite(m.relay[0])&&"number"==typeof m.relay[1]&&Number.isFinite(m.relay[1])&&seq<__acProbeMaxHops){/* S-3 (DEFENCE-IN-DEPTH: file43's ISOLATED world is the ONLY writer of this field today, so this is hardening, not a closure): `relay` is the proof that the frame really hit an IFRAME, and it is the only gate in front of minting a deeper capability, so junk must not pass. Number.isFinite(+x) alone was not enough: +null, +"" and +[] all coerce to 0, so a message claiming an IFRAME hit with no real coordinates would have bought a free hop. This is still the ONLY way a deeper hop is ever minted: the frame proved it hit an IFRAME and handed over the transformed point, and the depth is ours, computed here. */const cseq=seq+1,cc=p.id+"."+cseq+"."+__acProbeRand();p.caps[cc]=cseq;reply={ok:1,acCap:cc}}ans(reply);if(last){if(__acProbeContiguous(p))return void __acProbeStop(p)}__acProbeArm(p)}
+try{_Yk.runtime.onMessage.addListener((m,s,r)=>__acProbeAnswer(m,s,r));__acProbeListenerOk=!0}catch(a){__acProbeListenerOk=!1;/* console.error ON PURPOSE: sw.js replaces console.log/info/warn/debug with
+  function(){} unless advOpts.logSw is on, so a warn would be invisible exactly when it matters -
+  with logging off (the default) a failed registration would otherwise look like "the chain resolved
+  empty". error is the only sink that survives the stub; it stays out of the hot path (this line can
+  run once) and the __acProbeListenerOk flag is the harness-readable copy. */try{console.error("[AC-MV3] probe answer listener NOT registered - every hover probe will resolve []: "+(a&&a.message||a))}catch(e){}}
+let _3e=_we(function*(a,b=!1){let {mouse:c,win:d}=yield _Vy(_Ua,(b?_hs:_Ae)|_Qi);if((b=_cd[yield _aj(null,b)])&&"devtools"!=b.type)try{const g=b.activeTab.id;yield _wj(g,{allFrames:!0,matchAboutBlank:!0,file:"file43.js"});let h=[c.x-d.x,c.y-d.y];/* AC-MV3 (hover probe, 2026-12-28; closure round 2 2026-12-31; claim corrected 2026-12-31): tk is a per-probe secret minted here and BROADCAST to every frame over chrome.runtime ({acProbeTok}) BEFORE the probe is sent. That DELIVERY is page-invisible: a plain page has no chrome.runtime, so it cannot read the broadcast, cannot answer, and cannot start a probe - which is why the top frame can be required to present the token (in the typeof-guarded form) and why an answer carrying another or a released probe's token is dropped. tk is NOT secret from the frame it is aimed at, and the old wording here ("it never rides a channel the page cannot see") was wrong: every hop capability is tk+"."+depth+"."+rand and it is posted into the child window with targetOrigin "*", so that frame's own MAIN world can read the capability and the token prefix inside it. The invisible half of the protocol is the ANSWER channel; the REQUEST is visible to the page by design - which is exactly why a page can pre-empt a hop it can observe and cannot invent one it cannot. The barrier can never hang the probe: fin() fires once and the 250ms timer releases it if a frame never answers; the collection has its own settle window plus the __acProbeMaxMs cap. If the tab has no file43 receiver at all, sendMessage reports lastError and THIS probe (the captured p, not "whichever probe is current") closes at once with [] - MV2 parity: the old sendResponse never came either. */let tk="_p"+(Math.random()+"").slice(2)+(Date.now()+"").toString(36);try{yield k=>{let once=!1,fin=x=>{if(once)return;once=!0;k(x)};try{_Yk.tabs.sendMessage(g,{acProbeTok:tk},{},fin)}catch(err){fin()}setTimeout(fin,250)}}catch(err){}var e=yield f=>{let p;try{p=__acProbeBegin(g,tk,f)}catch(err){f([]);return}try{_Yk.tabs.sendMessage(g,{acProbeStart:1,viewportPoint:h,smartMode:a,token:tk},{frameId:0},()=>{try{_Yk.runtime.lastError&&__acProbeStop(p)}catch(err){}})}catch(err){__acProbeStop(p)}};_Aw("BP_to_topFrame")}catch(g){}return _Jw(e)?e:[]});
 function _Su(a){let b=a.getResponseHeader("Content-Disposition"),c=_5y(a.getResponseHeader("Content-Type"));if(b)var d=(d=b.match(/filename=(?:"([^"]+)"|([^;]+))/))&&(d[1]||d[2]);if(!d){if(d=a.responseURL.match(/^data:([^,;]*)/i))return a=_5y(d[1]),"dataUri"+(a?"."+a:"");d=_po(a.responseURL,c)}return _po(decodeURIComponent(d),c)}
 function _5y(a){const b={"text/plain":"txt","audio/mpeg":"mp3","audio/webm":"weba"};a=(a||"").match(/^[^,;]*/)[0].trim().toLowerCase();if(a in b)return b[a];a=(a.match(/\/([^+]+)/)||[,""])[1].replace(/^x-/,"");return"javascript"==a?"js":5>a.length?a:""}function _ql(a){let b=new Uint8Array(a.length);for(let c=0;c<a.length;++c)b[c]=a.charCodeAt(c);return b.buffer}
 function _2t(a,b){+a||(a=+_wh(a)[1]);b=_ps[a]=-1==b?!_ps[a]:!!+b;_Lk(_mu,{states:{[a]:b}});_Mi(["LOCAL","switchStates",{},a],b,0);_Yk.contextMenus.update("binSwtch:"+a,{checked:b});return b}var _tk=()=>_ru("sections");
@@ -728,7 +908,19 @@ a.wrtVert,k.win);h.x+=a.dX||0;h.y+=a.dY||0}return[k.mouse,h]}),I=_we(function*(a
 n=0<g&&g<_N;n&&(c=g);_Yk.tabs.executeScript(d,{allFrames:!0,matchAboutBlank:!0,code:`\n ${B.name}( ${c}, ${b.type==_Lo}, ${n?f?2:1:e?3:0} )\n `},_Aw);return!0}},r,B=function g(b,c,f){if(g){"undefined"==typeof r&&(r=[]);var e=r.indexOf(b);c&&-1==e&&r.push(b);!c&&0<=e&&r.splice(e,1);document.activeElement.dispatchEvent(new KeyboardEvent(c?"keydown":"keyup",{bubbles:!0,cancelable:!0,keyCode:b,which:b,location:f,repeat:c&&0<=e,shiftKey:0<=r.indexOf(16),ctrlKey:0<=r.indexOf(17),altKey:0<=r.indexOf(18)}))}}};
 ;
 /* ===== file48.js ===== */
-'use strict';let _rk=0;function _mw(){return _rk||"undefined"!=typeof _Vj&&!_ul(_Vj)}function _To(b,f,g,l){let m=g.bkgrnd?[0]:_qd(b);++_rk;_gr(g.scriptId,m,b,l)(e=>{--_rk;g.async||f(e)});g.async&&f(b)}
+'use strict';let _rk=0;
+/* AC-MV3 (2026-12-28): per-document token for the file23.html script
+sandbox created by e() below. The control is the manifest: it no longer lists
+*.html in web_accessible_resources, so a web page cannot embed the sandbox and
+post {funcCode}/{insertCode}/{scrtCtxVar} into it. This token is SPAM
+SUPPRESSION on top: it goes into the iframe URL (?acTok=…) and into every
+message we post into it, and file42's sandbox listener ignores a message that
+does not carry it. It is NOT the control itself — a page that could embed its
+own file23.html would choose both sides of the comparison. In the SW the
+iframe is replaced by the offscreen proxy (sw.js _Uu) and offscreen.js stamps
+its own per-document token instead. */
+const __acSbTok="t"+(Math.random()+"").slice(2)+(Date.now()+"").toString(36);
+function _mw(){return _rk||"undefined"!=typeof _Vj&&!_ul(_Vj)}function _To(b,f,g,l){let m=g.bkgrnd?[0]:_qd(b);++_rk;_gr(g.scriptId,m,b,l)(e=>{--_rk;g.async||f(e)});g.async&&f(b)}
 let _gr=_we(function*(b,f,g,l){let m=yield _zs(b);if(m){b=yield _Ue(b,f,g,m,void 0,l,!0);f=!1;l=[];for(let e of b)if(e)if(e===(e|0)&&(e=[e]),_Jw(e))f=!0,l.push(...e.map(n=>_Jw(n)?_Dw(n):_Yp[n]?n:null).filter(n=>n));else if("object"==typeof e&&"string"==typeof e.break&&1==Object.keys(e).length)return e;if(f)return l}return g}),_Ue=_we(function*(b,f,g,l,m,e,n,r){let a=[];for(let c of f)0<=c&&a.push(_A(b,c,g,l,m,e,n,r));return yield Promise.all(a)}),_Yh;
 {var _A=function(a,c,d,h,p,k,t,u){return new Promise((v,w)=>{_xj(c,{scriptId:a,tabId:c,targetTabs:d,funcCode:p?h+"":`${55>_rs?"":"async"}()=>{\n${h}\n}`,args:_Ii(p),/* AC-MV3 FIX (2026-08-05, FEATURES-MV3.md §7-13): append a per-MESSAGE ~suffix to the
       trigInstId. The nested runInTab/runInFrames execUserFunc carried the
@@ -741,10 +933,17 @@ let _gr=_we(function*(b,f,g,l){let m=yield _zs(b);if(m){b=yield _Ue(b,f,g,m,void
 // FIX: Don't block SW broadcast messages (they have _sw flag)
 // Only return true (async) when we actually handle the message
 _Yk.runtime.onMessage.addListener((a,c,d)=>{if(a._sw)return false; // Skip SW broadcasts
+/* AC-MV3 (2026-12-28): m() runs userAPI (ACtl.*) and handles
+imprtSttgs/viewSttgs/redirSttgs, and this channel is reachable by ANY other
+installed extension (the extension id is fixed in manifest.json). Ignore a
+message whose sender.id exists and is not our own — return false so the other
+listeners still see it. Messages without sender.id (in-page/internal paths)
+keep working; the sw.js gate is the same rule. */
+if(c&&"string"==typeof c.id&&c.id!==_Tj)return false;
 m(a,c.tab,d);return!0});
 let b={},f=
 a=>{for(var c=1;c in b;++c);b[c]=a;return c};const g=a=>_Yk.runtime.getURL(_ak)+"?file="+encodeURIComponent(a),l=_Es(-700,a=>_0j()(c=>_Xp(c)._ja(a)));let m=function(a,c,d){if(a.pongId)b[a.pongId]&&"dontDel"!=b[a.pongId](a.result)&&delete b[a.pongId];else if(c&&"userAPI"==a.type){++_rk;let h=()=>_Yh(a,c)((...p)=>{--_rk;d(...p)});_Yh?h():_9w("/file77.js",h)}else a.imprtSttgs?(window._ja||l)(a.imprtSttgs):a.viewSttgs?_Yk.tabs.create({active:!0,url:g(a.viewSttgs)}):a.redirSttgs&&_Yk.tabs.update(c.id,{url:g(a.redirSttgs)})},
-e=_cg(function*(a,c){let d=document.getElementById("BGScript");d||(d=_Uu('<iframe id=BGScript src="file23.html">').children[0],yield h=>{d.onload=h;document.body.appendChild(d)});a.pingId=f(c);d.contentWindow.postMessage(a,"*")}),n=_cg(function*(a,c,d){const t0=performance.now();let rs="";for(let p=0;;++p){var h=yield k=>{let once=!1;const fin1=(x,why)=>{if(once)return;once=!0;rs=why||("undefined"===typeof x?"cb-undef":x?"cb-val":"cb-null");k(x)};try{_Yk.tabs.sendMessage(a,c,{frameId:0},x=>fin1(x,(_Yk.runtime.lastError?"lasterr:"+_Yk.runtime.lastError.message:"cb-ok")))}catch(e){fin1(void 0,"throw:"+String(e&&e.message||e))}/* AC-MV3 FIX (2026-08-06, round 14): 8000 → 6000ms. The FIRST
+e=_cg(function*(a,c){let d=document.getElementById("BGScript");d||(d=_Uu('<iframe id=BGScript src="file23.html?acTok='+__acSbTok+'">').children[0],yield h=>{d.onload=h;document.body.appendChild(d)});a.pingId=f(c);a.acTok=__acSbTok;/* AC-MV3 (2026-12-28): token stamp (spam suppression - see __acSbTok above; the manifest WAR narrowing is the control). In the SW the fake iframe routes to offscreen.js, which restamps with its own token. */d.contentWindow.postMessage(a,"*")}),n=_cg(function*(a,c,d){const t0=performance.now();let rs="";for(let p=0;;++p){var h=yield k=>{let once=!1;const fin1=(x,why)=>{if(once)return;once=!0;rs=why||("undefined"===typeof x?"cb-undef":x?"cb-val":"cb-null");k(x)};try{_Yk.tabs.sendMessage(a,c,{frameId:0},x=>fin1(x,(_Yk.runtime.lastError?"lasterr:"+_Yk.runtime.lastError.message:"cb-ok")))}catch(e){fin1(void 0,"throw:"+String(e&&e.message||e))}/* AC-MV3 FIX (2026-08-06, round 14): 8000 → 6000ms. The FIRST
    userScripts.execute on a fresh page costs ~4-5s one-time (Chrome inits
    its userScripts subsystem; user VM 19:27: first execUserFunc +4909ms).
    round 13 raised the timeout 4000 → 8000ms so legit first calls could
@@ -782,8 +981,39 @@ d;yield _za(a);return}case "pubVar":d.pubVar=!0;case "var":{let [a,b]=d,c=d.pubV
 b,c]=d;c=c||{};a=yield P(a,h);let f=a.match(/[^.\/\\]*$/)[0],[l,q]=yield F(k.id,[b,f,c.format,c.quality],K);q=l.in("bin","image")?atob(q):_pk(q,c.format,!c.append);let m=yield _4u(a,q,null,c.append);if(m)throw yield L(m,a);return a}case "saveURL":{let [a,b]=d;r(a);b=yield P(b,h);let [c,f]=yield _mg(_1p(a,"binary"));if("\\"==b.slice(-1)){if(a.startsWith("data:"))throw"A filename must be specified when saving a data URI";let q=_Su(f);b+=q}let l=yield _4u(b,c);if(l)throw yield L(l,b);return b}case "getTabIds":{let [a,
 b=!0]=d;return yield p(a,b)}case "getTabInfo":{let [a]=d;a||0!=k.id||R();a=a?yield p(a):[k.id];_Jr=yield _O(_yl(a));let b={},c=0;for(let f of a){let l=yield Y(f,!c++);if(l||1==a.length)b[f]=l}return z(J,[b])}case "runInTab":{let [a,b,c]=d;2==d.length&&([b,c]=[c,b]);a=Q(yield p(a));if("string"==typeof c||1==d.length){let f=1==d.length?h:I(c,"script"),l=yield _zs(f);return yield _Ue(f,a,a,l,void 0,n)}if(c&&c.FUNC)return yield _Ue(h,a,a,c.FUNC,_Ii(b),n);A()}case "runInFrames":{let [a,b,c,f]=d;3==d.length&&
 ([c,f]=[f,c]);a=Q(yield p(a));if(f&&f.FUNC&&"object"==typeof b)return[].concat(...yield _Ue(h,a,a,f.FUNC,_Ii(c),n,!1,b));A()}case "runInPageCtx":{let [a,b]=d;if(1==d.length||2==d.length&&!b.FUNC)[a,b]=[b,a];if(0==k.id)throw"this function cannot be used in background scripts";if("string"==typeof b){b=yield N(b,h);const c="runInPageCtx "+b;let f=a||!(yield G(k.id,c));if(f){let l=b;if(_1(b)){let m=yield O(h,b,"objectUrl");l=z(C,m)}let q=yield F(k.id,l,m=>runInPageCtx(m.funcCode?FN(m.funcCode)(...m.args):
-m));if(q.error)throw q.error;yield G(k.id,c,!0)}return!!f}if(b&&b.FUNC){let c=yield F(k.id,[b.FUNC,_Ii(a)],(f,l)=>q=>{runInPageCtx("funcExecLstnr",()=>{window.addEventListener("message",u=>{if(u.source==window&&u.data.funcName&&u.data.args){try{var w={result:window[u.data.funcName](...u.data.args)}}catch(y){w={error:y.message||y}}delete window[u.data.funcName];let B=y=>window.postMessage({response:y,funcName:u.data.funcName},"*");w.result instanceof Promise?w.result.then(y=>B({result:y}),y=>B({error:y})):
-B(w)}})})();let m="_"+(Math.random()+"").slice(2);window.addEventListener("message",function B(w){w.source==window&&w.data.funcName==m&&w.data.response&&(q(w.data.response),window.removeEventListener("message",B))});runInPageCtx({code:`var ${m} = ${f}`})();window.postMessage({funcName:m,args:l},"*")});if(c.error)throw c.error;return c.result}A()}case "openURL":{let [a,b]=d;a=_Ii(a);for(let l of a)r(l);let c={url:a,winType:"normal",newTabs:!0},f=[];b&&(1==Object.keys(b).length&&(b.newWindow||b.leftOf||
+m));/* AC-MV3 FIX (2026-12-28): same no-answer guard as the FUNC branch
+below — the transport resolves undefined when the page never answers. */if(null==q)throw"no answer from the page context (timeout)";if(q.error)throw q.error;yield G(k.id,c,!0)}return!!f}if(b&&b.FUNC){let c=yield F(k.id,[b.FUNC,_Ii(a)],(f,l)=>q=>{runInPageCtx("funcExecLstnr",()=>{window.addEventListener("message",u=>{if(u.source==window&&u.data.funcName&&u.data.args){try{var w={result:window[u.data.funcName](...u.data.args)}}catch(y){w={error:y.message||y}}delete window[u.data.funcName];let B=y=>window.postMessage({response:y,funcName:u.data.funcName},"*");w.result instanceof Promise?w.result.then(y=>B({result:y}),y=>B({error:y})):
+B(w)}})})();/* AC-MV3 (runInPageCtx closure, 2026-12-31):
+the round trip through the page is GONE on this path — the value now comes back from
+the injection itself. The old code posted {funcName,args} into the page's own
+window and waited for a {response,...} post back; the per-call token was required
+in the ANSWER only, so a page could still post the CALL itself and run the user
+function with page-chosen args (measured residual, Test/LIVE-BASELINE.md §8).
+chrome.userScripts.execute DOES await a thenable completion value and returns it
+(measured live, Test/LIVE-BASELINE.md §7 CASE A/O), so one injection can run the
+function and answer with its return value. Nothing is posted to the page any
+more, therefore nothing the page posts can be read as an answer: a page hook on
+window.postMessage cannot break or feed this call. Three rules shape the code:
+  (1) Chrome SERIALIZES the completion value: a synchronous throw, an async throw
+      and a rejected promise all come back as result null with the execute promise
+      FULFILLED, a DOM node comes back as {} and a function/Symbol/undefined come
+      back as null (LIVE-BASELINE §7 C/D/L/E/G/I/J). So the call is wrapped in
+      try/catch INSIDE the injected code, the rejection path is caught by await,
+      and the answer is a TAGGED ENVELOPE: {ok:1,v:<encoded result>} or
+      {ok:0,error:<message>}. A collapsed null can never be read as "the function
+      returned undefined", because undefined travels as {"\u0000acT":"u"}; it stays
+      "no answer", which is what the transport reports.
+  (2) Args and the result use the repo tagged JSON codec (__acEnc/__acDec, the
+      same functions sw.js injects into this USER_SCRIPT world), never raw
+      structured clone: undefined, NaN, Infinity, -0, BigInt, Date, RegExp, Map and
+      Set survive messaging. Non-serializable values (DOM nodes, functions) still
+      arrive as {}/null, because Chrome serializes the completion value before the
+      SW ever sees it.
+  (3) The MAIN-world proxy that used to answer this post (the AC-MV3-PROXY
+      'var m = <fn>' branch in sw.js) stays there for any other caller, but this
+      path no longer uses it; runInPageCtx("funcExecLstnr",...) above stays as the
+      no-op ack sw.js gives it, so the MV2 listener source keeps its pin. */
+try{if("string"!=typeof f||"function"!=typeof __acEnc||"function"!=typeof __acDec)throw"runInPageCtx: the user-script codec is unavailable in this world";let __acArgs=JSON.stringify(__acEnc(l||[])),__acBody="(function(){var __acEnc="+__acEnc.toString()+";var __acDec="+__acDec.toString()+";try{var F=("+f+");if(typeof F!=='function')return Promise.resolve({ok:0,error:'the function source is not a function'});var A=__acDec("+__acArgs+");return (async function(){try{var v=await F.apply(null,A);try{return {ok:1,v:__acEnc(v)}}catch(x){return {ok:0,error:'the result is not serializable: '+String(x&&x.message||x)}}}catch(x){return {ok:0,error:String(x&&x.message||x)}}})()}catch(x){return {ok:0,error:String(x&&x.message||x)}}})()";runInPageCtx({code:__acBody})(r=>{r&&1===r.ok?q({result:r.v}):r&&0===r.ok?q({error:"runInPageCtx: "+(r.error||"the page function threw")}):r&&void 0!==r.error?q({error:String(r.error)}):q({error:"no answer from the page context (injection)"})})}catch(e){q({error:String(e&&e.message||e)})}});/* AC-MV3 FIX (2026-12-28): when the MAIN-world answer never arrives the transport (file48 n() give-up after the 2x6s attempts, or a dedup no-op ack) resolves this yield with undefined — c.error then threw "Cannot read properties of undefined (reading 'error')" instead of a real timeout. A delivered answer is ALWAYS an object (listener B gates on w.data.response; a user function returning undefined arrives as {result:undefined}), so null here means "no answer". */if(null==c)throw"no answer from the page context (timeout)";if(c.error)throw c.error;return c.result}A()}case "openURL":{let [a,b]=d;a=_Ii(a);for(let l of a)r(l);let c={url:a,winType:"normal",newTabs:!0},f=[];b&&(1==Object.keys(b).length&&(b.newWindow||b.leftOf||
 b.rightOf)?b.leftOf?(c.tabPos="before",c.refTab=(yield p(b.leftOf))[0]):b.rightOf?(c.tabPos="after",c.refTab=(yield p(b.rightOf))[0]):(c.tabPos="newWin",c.incognito=!!(b.newWindow+"").match(/\bincognito\b/i),(b.newWindow+"").match(/\bpopup\b/i)&&(c.winType="popup")):f=yield p(b));return(yield l=>_Mh(f,l,c))[0]}case "closeTab":{let [a]=d;if(!a&&0==k.id)return[];a=a?yield p(a):[k.id];yield b=>_Zj(a,b);return a.length}case "setTabState":{let [a,b,c=_qa,f=!0]=d;if(!a&&0==k.id)return 0;a=a?yield p(a):
 [k.id];const l={active:"activateTabs",focused:"focusWin",selected:"highlightTabs",pinned:"pinTabs",muted:"muteTabs",minimized:"minimizeWins",maximised:"maximizeWins",maximized:"maximizeWins",restored:"restoreWins",fullscreen:"fullscreenWins",hidden:"hideWins",topmost:"topmostWins"};b=_Ha(b).split(" ");for(let q of b){if(!l[q])throw`'${q}' is not a valid state`;yield m=>_Fu(m);yield m=>_gh(l[q],"action").value(a,m,{mode:c==_fa?+c:+!!c,noAnim:!f})}return a.length}case "execAction":{let [a,b]=d,c=a;
 if(!(a instanceof RegExp)){a=_Ha(a);let m=a.slice(1),u=_gh(m,"action");if("#"==a[0]&&u){b||0!=k.id||(b="#currentTab");b=b?yield p(b,!1):[k.id];let w=_Jw(u.value)?u.value:[{sequence:[{action:m}]}];return _qd(yield _rf(w,b))}}b&&(b=yield p(b,!1));let f=[],l=yield _ru("trigActList"),q=0;for(let [m,u]of l)if(!u.disabled&&(a instanceof RegExp?a.test(u.title):!_Vo(a,_Ha(u.title)))){let w=yield _rf(_ek[m],b);f.push(...w);++q}if(0==q)throw`No action found for "${c}"`;return _qd(f)}case "favoriteTabs":{let [a,
@@ -962,7 +1192,19 @@ function _au(a,b){_kk&&(3E3>Math.abs(Date.now()-_kk)&&b.startsWith("https://www.
 // Tab URL/status updates
 {let a={},b;_Yk.tabs.onUpdated.addListener((c,d)=>{let e="loading"==d.status?_oe:"complete"==d.status?_Fd:d.discarded?_oi:d.audible?_I:!1===d.audible?_Iw:0;if(e==_oi){if(c==b){b=null;return}b=c}d.url&&(c==_Np&&_Ja(d.url),_lf(_Yp,c).url=d.url,_kk&&_au(c,d.url),_Wo(_Gp,c));if(e){e==_oe&&c in _da&&(_Hs[c]=Date.now(),_Yk.tabs.getZoom(c,f=>{_yd(f,2)!=_da[c]&&_hr(c,_da[c],!0)}));if(e==_oe){a[c]=setTimeout(()=>{delete a[c];_Wo(e,c)},10);return}if(e==_Fd&&a[c]){clearTimeout(a[c]);return}_Wo(e,c)}_5g&&d.favIconUrl&&
 (d=_ig(_zh(_Yp[c])),delete _7o[d],_Zs(d)(_ay));e==_Fd&&_rr&&_Lk(_Ww,{tabId:c});e==_Fd&&((new URL(_zh(_Yp[c]))).hostname.in(_mo,_9n)||"file:"==(new URL(_zh(_Yp[c]))).protocol&&_id)&&_Zr(c)})}
-function _Zr(a){try{_Yk.scripting.executeScript({target:{tabId:a},world:"ISOLATED",injectImmediately:true,func:b=>{try{let c=d=>{try{if(d&&chrome&&chrome.runtime&&chrome.runtime.sendMessage)chrome.runtime.sendMessage({[d.value]:decodeURI(d.closest("a").href)})}catch(e){/* stale/revoked context after an extension reload — the NEW injection handles the event */}};if(!window.__acBridge){window.__acBridge=1;addEventListener("webSettgs",d=>{try{c(d.target)}catch(e){}});console.log("[AC-BRIDGE] installed ver="+b+" url="+location.href)}let el=document.querySelector("ACtlExt");if(!el){el=document.createElement("ACtlExt");(document.head||document.documentElement).appendChild(el)}el.setAttribute("ver",b);try{c(document.querySelector("a [value=redirSttgs]"))}catch(e){}}catch(e){console.error("[AC-BRIDGE] error: "+(e&&e.message||e))}},args:["2025.4.22"]}).then(()=>{console.log("[AC-SITE] bridge injected into tab "+a)}).catch(e=>{console.error("[AC-SITE] bridge injection FAILED tab "+a+": "+(e&&e.message||e))})}catch(e){console.error("[AC-SITE] bridge injection THREW tab "+a+": "+(e&&e.message||e))}}
+// AC-MV3 (2026-12-31): advOpts.noJsApi — the "Disable page scripting (JS API)"
+// checkbox in Options → Advanced Options — also switches the SITE bridge off.
+// _Zr is the only injector of the webSettgs/ACtlExt bridge and it calls the
+// scripting API directly, so it never passes the worker-side page-shim gate
+// (sw.js __acJsApiGate). Gating it HERE covers BOTH of its triggers: the
+// tabs.onUpdated "complete" call above and sw.js __acReinjectSiteBridge().
+// The flag is read AT CALL TIME from self.__acNoJsApi, the value sw.js
+// __acSetNoJsApi() publishes on the shared worker global (importScripts → this
+// bundle runs in that same global); reading it at load time would freeze a
+// value that changes through storage.onChanged. undefined means the very first
+// advOpts read has not resolved yet — the call then waits (6 × 250 ms, the
+// SW re-injects at 0/2/6/12 s anyway) instead of running page code blind.
+function _Zr(a,b){if(void 0===self.__acNoJsApi){if(6>(b||0))setTimeout(()=>_Zr(a,(b||0)+1),250);return}if(self.__acNoJsApi){try{console.warn("[AC-MV3] JS API disabled by option — refused siteBridge")}catch(e){}return}try{_Yk.scripting.executeScript({target:{tabId:a},world:"ISOLATED",injectImmediately:true,func:b=>{try{let c=d=>{try{if(d&&chrome&&chrome.runtime&&chrome.runtime.sendMessage)chrome.runtime.sendMessage({[d.value]:decodeURI(d.closest("a").href)})}catch(e){/* stale/revoked context after an extension reload — the NEW injection handles the event */}};if(!window.__acBridge){window.__acBridge=1;addEventListener("webSettgs",d=>{try{c(d.target)}catch(e){}});console.log("[AC-BRIDGE] installed ver="+b+" url="+location.href)}let el=document.querySelector("ACtlExt");if(!el){el=document.createElement("ACtlExt");(document.head||document.documentElement).appendChild(el)}el.setAttribute("ver",b);try{c(document.querySelector("a [value=redirSttgs]"))}catch(e){}}catch(e){console.error("[AC-BRIDGE] error: "+(e&&e.message||e))}},args:["2025.4.22"]}).then(()=>{console.log("[AC-SITE] bridge injected into tab "+a)}).catch(e=>{console.error("[AC-SITE] bridge injection FAILED tab "+a+": "+(e&&e.message||e))})}catch(e){console.error("[AC-SITE] bridge injection THREW tab "+a+": "+(e&&e.message||e))}}
 // Tab attached to different window
 _Yk.tabs.onAttached.addListener((a,b)=>{_lf(_Yp,a).windowId=b.newWindowId});
 
